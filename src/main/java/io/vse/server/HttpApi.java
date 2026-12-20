@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.vse.bench.BenchmarkSpec;
 import io.vse.engine.BulkOp;
 import io.vse.engine.Document;
 import io.vse.engine.IndexSettings;
@@ -52,6 +53,16 @@ import java.util.concurrent.Executors;
  *   POST   /{index}/_flush           snapshot + truncate WAL
  *   POST   /{index}/_forcemerge      expunge deletes, rebuild graph
  *   GET    /{index}/_stats           index statistics
+ *
+ *   GET    /_ui/                     web console (search playground, benchmark testing ground,
+ *                                    HNSW explorer)
+ *   POST   /_bench                   start a benchmark job (BenchmarkSpec JSON)
+ *   GET    /_bench, /_bench/{id}     list jobs / job progress and rows
+ *   DELETE /_bench/{id}              cancel a job
+ *   GET    /_bench/_defaults         default spec and server limits
+ *   POST   /_viz/hnsw/build          build a 2-D graph for the explorer
+ *   POST   /_viz/hnsw/search         traced search on that graph
+ *   POST   /_demo/products           load a synthetic product catalogue
  * </pre>
  */
 public final class HttpApi implements AutoCloseable {
@@ -67,6 +78,8 @@ public final class HttpApi implements AutoCloseable {
   private final RequestParser parser = new RequestParser(json);
   private final HttpServer server;
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+  private final BenchmarkJobs benchmarks = new BenchmarkJobs();
+  private final HnswExplorer explorer = new HnswExplorer();
 
   public HttpApi(SearchEngine engine, String host, int port) throws IOException {
     this.engine = engine;
@@ -87,9 +100,18 @@ public final class HttpApi implements AutoCloseable {
   public void close() {
     server.stop(0);
     executor.shutdown();
+    benchmarks.close();
   }
 
   private record Response(int status, Object body) {}
+
+  /** A non-JSON body (static UI files). */
+  private record Raw(byte[] bytes, String contentType) {}
+
+  private record Redirect(String location) {}
+
+  private static final java.util.regex.Pattern ASSET = java.util.regex.Pattern.compile(
+      "[a-zA-Z0-9_-]+\\.(html|js|css|svg|ico)");
 
   private void handle(HttpExchange ex) throws IOException {
     long t0 = System.nanoTime();
@@ -112,8 +134,18 @@ public final class HttpApi implements AutoCloseable {
       LOG.log(System.Logger.Level.ERROR, "unhandled error for " + ex.getRequestURI(), e);
       response = error(500, "internal_server_error", String.valueOf(e));
     }
-    byte[] bytes = response.body() == null ? new byte[0] : json.writeValueAsBytes(response.body());
-    ex.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+    byte[] bytes;
+    if (response.body() instanceof Raw raw) {
+      bytes = raw.bytes();
+      ex.getResponseHeaders().set("Content-Type", raw.contentType());
+      ex.getResponseHeaders().set("Cache-Control", "no-cache");
+    } else if (response.body() instanceof Redirect r) {
+      bytes = new byte[0];
+      ex.getResponseHeaders().set("Location", r.location());
+    } else {
+      bytes = response.body() == null ? new byte[0] : json.writeValueAsBytes(response.body());
+      ex.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+    }
     ex.getResponseHeaders().set("X-Took-Micros", Long.toString((System.nanoTime() - t0) / 1000));
     boolean head = "HEAD".equals(ex.getRequestMethod());
     ex.sendResponseHeaders(response.status(), head ? -1 : bytes.length);
@@ -133,10 +165,35 @@ public final class HttpApi implements AutoCloseable {
         .toArray(String[]::new);
 
     if (parts.length == 0) {
+      String accept = ex.getRequestHeaders().getFirst("Accept");
+      if (method.equals("GET") && accept != null && accept.contains("text/html")) {
+        return new Response(302, new Redirect("/_ui/")); // browsers get the console
+      }
       return ok(Map.of("name", "vse", "version", Map.of("number", VERSION),
           "tagline", "You Know, for Vectors"));
     }
     String first = parts[0];
+    if (first.equals("_ui")) {
+      if (parts.length == 1 && !ex.getRequestURI().getRawPath().endsWith("/")) {
+        return new Response(302, new Redirect("/_ui/"));
+      }
+      return asset(parts.length == 1 ? "index.html" : parts[1]);
+    }
+    if (first.equals("_bench")) {
+      return bench(ex, method, parts);
+    }
+    if (first.equals("_viz") && parts.length == 3 && parts[1].equals("hnsw") && method.equals("POST")) {
+      return switch (parts[2]) {
+        case "build" -> ok(explorer.build(body(ex)));
+        case "search" -> ok(explorer.search(body(ex)));
+        default -> error(400, "invalid_request", "unknown explorer action [" + parts[2] + "]");
+      };
+    }
+    if (first.equals("_demo") && parts.length == 2 && parts[1].equals("products") && method.equals("POST")) {
+      JsonNode b = body(ex);
+      return ok(DemoData.load(engine, b.path("index").asText("demo-products"),
+          b.path("n").asInt(5_000), b.path("dims").asInt(64), b.path("type").asText("hnsw")));
+    }
     if (first.equals("_health") || (first.equals("_cluster") && parts.length > 1)) {
       return ok(Map.of("status", "green", "number_of_indices", engine.all().size()));
     }
@@ -202,6 +259,58 @@ public final class HttpApi implements AutoCloseable {
       case "_count" -> ok(Map.of("count", idx.docCount()));
       default -> error(400, "invalid_request", "unknown action [" + action + "]");
     };
+  }
+
+  private Response bench(HttpExchange ex, String method, String[] parts) throws IOException {
+    if (parts.length == 1) {
+      return switch (method) {
+        case "POST" -> {
+          BenchmarkSpec spec = BenchmarkSpec.fromJson(body(ex)).checkServerLimits();
+          yield new Response(202, BenchmarkJobs.view(benchmarks.submit(spec), false));
+        }
+        case "GET" -> ok(Map.of("jobs",
+            benchmarks.all().stream().map(j -> BenchmarkJobs.view(j, false)).toList()));
+        default -> methodNotAllowed(method);
+      };
+    }
+    if (parts[1].equals("_defaults")) {
+      BenchmarkSpec d = BenchmarkSpec.defaults(20_000, 64);
+      return ok(Map.of("spec", d, "limits", Map.of(
+          "max_n", BenchmarkSpec.MAX_N, "max_dims", BenchmarkSpec.MAX_DIMS,
+          "max_values", BenchmarkSpec.MAX_VALUES, "max_queries", BenchmarkSpec.MAX_QUERIES,
+          "cores", Runtime.getRuntime().availableProcessors())));
+    }
+    BenchmarkJobs.Job job = benchmarks.get(parts[1]);
+    if (job == null) {
+      return error(404, "resource_not_found_exception", "no benchmark [" + parts[1] + "]");
+    }
+    return switch (method) {
+      case "GET" -> ok(BenchmarkJobs.view(job, true));
+      case "DELETE" -> {
+        job.cancel.set(true);
+        yield ok(Map.of("acknowledged", true));
+      }
+      default -> methodNotAllowed(method);
+    };
+  }
+
+  private Response asset(String name) throws IOException {
+    if (!ASSET.matcher(name).matches()) {
+      return error(404, "not_found", "no such asset [" + name + "]");
+    }
+    try (InputStream in = HttpApi.class.getResourceAsStream("/ui/" + name)) {
+      if (in == null) {
+        return error(404, "not_found", "no such asset [" + name + "]");
+      }
+      String type = switch (name.substring(name.lastIndexOf('.') + 1)) {
+        case "html" -> "text/html; charset=UTF-8";
+        case "js" -> "text/javascript; charset=UTF-8";
+        case "css" -> "text/css; charset=UTF-8";
+        case "svg" -> "image/svg+xml";
+        default -> "image/x-icon";
+      };
+      return ok(new Raw(in.readAllBytes(), type));
+    }
   }
 
   private Response doc(HttpExchange ex, SearchIndex idx, String method, String id)

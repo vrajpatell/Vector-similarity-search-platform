@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vse · vector similarity search</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#overview" aria-label="vse home">
+    <img src="favicon.svg" alt="" width="28" height="28">
+    <span class="brand-name">vse</span>
+    <span class="brand-sub">vector similarity search</span>
+  </a>
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <a role="tab" href="#overview" data-tab="overview">Overview</a>
+    <a role="tab" href="#playground" data-tab="playground">Search playground</a>
+    <a role="tab" href="#bench" data-tab="bench">Benchmark lab</a>
+    <a role="tab" href="#explorer" data-tab="explorer">HNSW explorer</a>
+  </nav>
+  <div class="topbar-right">
+    <span id="health" class="pill" title="Server health"><span class="dot"></span><span>connecting…</span></span>
+    <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg></button>
+    <a class="icon-btn" href="https://github.com/vrajpatell/Vector-similarity-search-platform" target="_blank" rel="noopener" title="Source on GitHub" aria-label="Source on GitHub">
+      <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+    </a>
+  </div>
+</header>
+
+<main>
+<!-- ============================== OVERVIEW ============================== -->
+<section id="tab-overview" class="tab-panel" role="tabpanel">
+  <div class="hero">
+    <div>
+      <h1>Vector similarity search, built from first principles</h1>
+      <p class="lede">Concurrent HNSW, IVF with int8 and product quantization, a filter-aware query
+        planner, BM25 + reciprocal rank fusion, and a write-ahead-logged store, all in core Java
+        behind an Elasticsearch-compatible API. Everything on this page runs live against this server.</p>
+      <div class="hero-actions">
+        <a class="btn primary" href="#bench">Run a benchmark</a>
+        <a class="btn" href="#explorer">Watch HNSW search</a>
+        <a class="btn" href="#playground">Try a search</a>
+      </div>
+    </div>
+    <div class="stat-grid" id="overview-stats" aria-live="polite"></div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-head"><h2>Load the demo catalogue</h2></div>
+      <p class="muted">A synthetic product catalogue whose vectors and titles agree: categories are
+        clusters, product types are sub-clusters, titles use each category's words. It gives
+        "more like this", BM25 and hybrid fusion real structure to work with.</p>
+      <form id="demo-form" class="form-row">
+        <label>Documents <input name="n" type="number" min="100" max="100000" value="20000"></label>
+        <label>Dimensions <input name="dims" type="number" min="8" max="1024" value="64"></label>
+        <label>Index
+          <select name="type"><option value="hnsw">HNSW</option><option value="ivf">IVF int8</option><option value="flat">Flat (exact)</option></select>
+        </label>
+        <button class="btn primary" type="submit">Load demo-products</button>
+      </form>
+      <p id="demo-status" class="status-line" role="status"></p>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Indices</h2><button class="btn small" id="refresh-indices" type="button">Refresh</button></div>
+      <div class="table-wrap"><table class="data-table" id="indices-table">
+        <thead><tr><th>Index</th><th>Type</th><th class="num">Dims</th><th class="num">Docs</th><th class="num">Resident MB</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </div>
+  </div>
+
+  <h2 class="section-title">What's inside</h2>
+  <div class="feature-grid">
+    <article class="feature"><h3>Concurrent HNSW</h3><p>Diversity-heuristic graph with one monitor per adjacency list. No thread ever holds two locks, so parallel inserts are deadlock-free by construction.</p></article>
+    <article class="feature"><h3>IVF + quantization</h3><p>k-means++ partitions with residual int8 or product-quantized codes, scored asymmetrically, then exactly rescored. 0.998 recall at 3.7× less memory.</p></article>
+    <article class="feature"><h3>Filter-aware planner</h3><p>Filtered traversal, ACORN-style two-hop, or exact scan, picked per query from filter cardinality, with a visit budget that caps the worst case.</p></article>
+    <article class="feature"><h3>Hybrid relevance</h3><p>BM25 inverted index fused with kNN through reciprocal rank fusion or weighted linear fusion, under the same pre-filter.</p></article>
+    <article class="feature"><h3>Durable by design</h3><p>CRC-framed write-ahead log with group commit, atomic snapshots, torn-write truncation and parallel crash recovery.</p></article>
+    <article class="feature"><h3>Elasticsearch-compatible</h3><p><code>_doc</code>, <code>_bulk</code>, <code>_search</code> with <code>knn</code>, <code>match</code>, <code>filter</code> and <code>rank.rrf</code>. Existing clients and habits carry over.</p></article>
+  </div>
+</section>
+
+<!-- ============================== PLAYGROUND ============================== -->
+<section id="tab-playground" class="tab-panel" role="tabpanel" hidden>
+  <div class="split">
+    <form id="search-form" class="card side-form" autocomplete="off">
+      <div class="card-head"><h2>Query</h2></div>
+      <label>Index <select name="index" id="pg-index"></select></label>
+
+      <fieldset>
+        <legend>Query vector</legend>
+        <div class="seg" role="radiogroup">
+          <label><input type="radio" name="vsource" value="doc" checked> Like a document</label>
+          <label><input type="radio" name="vsource" value="random"> Random</label>
+          <label><input type="radio" name="vsource" value="none"> None (text only)</label>
+        </div>
+        <div class="inline" id="pg-doc-row">
+          <input name="doc" id="pg-doc" placeholder="document id, e.g. p42">
+          <button class="btn small" type="button" id="pg-random-doc">Pick random</button>
+        </div>
+        <p class="hint" id="pg-doc-preview"></p>
+      </fieldset>
+
+      <label>Text query (BM25) <input name="text" placeholder="e.g. waterproof boots"></label>
+
+      <fieldset>
+        <legend>Filters</legend>
+        <div id="pg-filters"></div>
+        <button class="btn small" type="button" id="pg-add-filter">+ Add filter</button>
+        <datalist id="pg-fields"></datalist>
+      </fieldset>
+
+      <div class="form-grid">
+        <label>k <input name="k" type="number" min="1" max="100" value="10"></label>
+        <label>num_candidates <input name="nc" type="number" min="1" max="10000" value="100"></label>
+        <label>Filter strategy
+          <select name="strategy"><option>auto</option><option>exact</option><option>filtered_traversal</option><option>two_hop</option></select>
+        </label>
+        <label>nprobe (IVF) <input name="nprobe" type="number" min="1" placeholder="index default"></label>
+        <label>Fusion
+          <select name="fusion"><option value="rrf">RRF</option><option value="linear">Linear</option></select>
+        </label>
+        <label>Vector weight (linear) <input name="vw" type="number" min="0" max="1" step="0.1" value="0.5"></label>
+      </div>
+      <div class="actions">
+        <button class="btn primary" type="submit">Search</button>
+        <button class="btn" type="button" id="pg-compare">Compare filter strategies</button>
+      </div>
+    </form>
+
+    <div class="results-col">
+      <div class="card">
+        <div class="card-head"><h2>Results</h2><span class="muted" id="pg-summary"></span></div>
+        <div id="pg-profile" class="profile"></div>
+        <ol id="pg-results" class="results"></ol>
+      </div>
+      <div class="card" id="pg-compare-card" hidden>
+        <div class="card-head"><h2>Strategy comparison</h2><span class="muted">same query, each strategy forced</span></div>
+        <div class="table-wrap"><table class="data-table" id="pg-compare-table">
+          <thead><tr><th>Strategy</th><th>Executed as</th><th class="num">Vectors scored</th><th class="num">Server µs</th><th class="num">Recall vs exact</th></tr></thead><tbody></tbody>
+        </table></div>
+      </div>
+      <details class="card">
+        <summary><h2>Request</h2></summary>
+        <div class="code-actions"><button class="btn small" type="button" id="pg-copy-curl">Copy as curl</button></div>
+        <pre id="pg-request" class="code"></pre>
+      </details>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== BENCHMARK ============================== -->
+<section id="tab-bench" class="tab-panel" role="tabpanel" hidden>
+  <div class="split">
+    <form id="bench-form" class="card side-form">
+      <div class="card-head"><h2>Benchmark spec</h2></div>
+      <div class="presets" role="group" aria-label="Presets">
+        <button class="chip" type="button" data-preset="quick">Quick · 20k×64</button>
+        <button class="chip" type="button" data-preset="standard">Standard · 100k×128</button>
+        <button class="chip" type="button" data-preset="stress">Stress · spread 2.5</button>
+        <button class="chip" type="button" data-preset="filters">Filters only</button>
+      </div>
+      <fieldset><legend>Data (synthetic Gaussian mixture)</legend>
+        <div class="form-grid">
+          <label>Vectors <input name="n" type="number" min="100"></label>
+          <label>Dimensions <input name="dims" type="number" min="2"></label>
+          <label>Clusters <input name="clusters" type="number" min="1"></label>
+          <label>Spread <input name="spread" type="number" step="0.1" min="0.1"></label>
+          <label>Queries <input name="queries" type="number" min="1"></label>
+          <label>k <input name="k" type="number" min="1" max="100"></label>
+          <label>Similarity <select name="similarity"><option value="cosine">cosine</option><option value="dot_product">dot_product</option><option value="l2_norm">l2_norm</option></select></label>
+          <label>Threads <input name="threads" type="number" min="1"></label>
+        </div>
+      </fieldset>
+      <fieldset><legend>HNSW</legend>
+        <div class="form-grid">
+          <label>m <input name="hnsw_m" type="number" min="2"></label>
+          <label>ef_construction <input name="hnsw_ef_construction" type="number" min="1"></label>
+        </div>
+        <label>ef sweep <input name="ef_search" placeholder="10, 20, 50, 100, 200"></label>
+      </fieldset>
+      <fieldset><legend>IVF</legend>
+        <div class="form-grid">
+          <label>nlist <input name="nlist" type="number" min="1"></label>
+          <label>pq_m <input name="pq_m" type="number" min="1"></label>
+        </div>
+        <label>nprobe sweep <input name="nprobes" placeholder="4, 8, 16, 32"></label>
+        <div class="checks" id="bench-quant">
+          <label><input type="checkbox" value="none" checked> float</label>
+          <label><input type="checkbox" value="int8" checked> int8</label>
+          <label><input type="checkbox" value="pq" checked> PQ</label>
+        </div>
+      </fieldset>
+      <fieldset><legend>Filtered search (HNSW)</legend>
+        <label>Selectivities <input name="selectivities" placeholder="0.5, 0.2, 0.05, 0.005"></label>
+        <div class="checks" id="bench-strategies">
+          <label><input type="checkbox" value="auto" checked> auto</label>
+          <label><input type="checkbox" value="exact" checked> exact</label>
+          <label><input type="checkbox" value="filtered_traversal" checked> filtered traversal</label>
+          <label><input type="checkbox" value="two_hop" checked> two-hop</label>
+        </div>
+      </fieldset>
+      <p class="hint" id="bench-limits"></p>
+      <div class="actions">
+        <button class="btn primary" type="submit" id="bench-run">Run benchmark</button>
+        <button class="btn" type="button" id="bench-cancel" disabled>Cancel</button>
+      </div>
+    </form>
+
+    <div class="results-col">
+      <div class="card">
+        <div class="card-head"><h2 id="bench-title">Results</h2>
+          <select id="bench-history" aria-label="Previous runs"><option value="">Previous runs…</option></select>
+        </div>
+        <div class="progress" id="bench-progress" hidden>
+          <div class="progress-track"><div class="progress-fill" id="bench-progress-fill"></div></div>
+          <div class="progress-text"><span id="bench-phase"></span><span id="bench-elapsed" class="muted"></span></div>
+        </div>
+        <div class="stat-grid small" id="bench-headline"></div>
+        <p class="empty" id="bench-empty">Pick a preset and press <b>Run benchmark</b>. Results stream in as each configuration finishes.</p>
+      </div>
+
+      <div class="card chart-card" id="chart-pareto-card" hidden>
+        <div class="card-head"><div><h2>Recall vs. throughput</h2><p class="muted sub">Each point is one setting of the search-time knob (<code>ef</code> for HNSW, <code>nprobe</code> for IVF). Up and to the right is better.</p></div></div>
+        <div class="legend" id="legend-pareto"></div>
+        <div class="chart" id="chart-pareto" style="height:340px"></div>
+      </div>
+
+      <div class="grid-2" id="filter-charts" hidden>
+        <div class="card chart-card">
+          <div class="card-head"><div><h2>Filtered search: cost</h2><p class="muted sub">Vectors scored per query (log scale). Lower is cheaper.</p></div></div>
+          <div class="legend" id="legend-filter"></div>
+          <div class="chart" id="chart-filter-cost" style="height:280px"></div>
+        </div>
+        <div class="card chart-card">
+          <div class="card-head"><div><h2>Filtered search: recall</h2><p class="muted sub">Recall@k against exact filtered results.</p></div></div>
+          <div class="legend" id="legend-filter-2"></div>
+          <div class="chart" id="chart-filter-recall" style="height:280px"></div>
+        </div>
+      </div>
+
+      <div class="card chart-card" id="chart-memory-card" hidden>
+        <div class="card-head"><div><h2>Resident memory by index</h2><p class="muted sub">Memory that must stay hot for fast search. Quantized IVF keeps only codes hot; full vectors are read only to rescore.</p></div></div>
+        <div class="chart" id="chart-memory" style="height:200px"></div>
+      </div>
+
+      <details class="card" id="bench-table-card" hidden>
+        <summary><h2>Table view</h2></summary>
+        <div class="code-actions">
+          <button class="btn small" type="button" id="bench-copy-md">Copy as Markdown</button>
+          <button class="btn small" type="button" id="bench-download">Download JSON</button>
+        </div>
+        <div class="table-wrap"><table class="data-table" id="bench-table">
+          <thead><tr><th>Index</th><th>Setting</th><th class="num">Filter</th><th class="num">Recall</th><th class="num">QPS</th><th class="num">p50 ms</th><th class="num">p99 ms</th><th class="num">Scored</th><th class="num">MB</th><th>Executed as</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== EXPLORER ============================== -->
+<section id="tab-explorer" class="tab-panel" role="tabpanel" hidden>
+  <div class="split">
+    <div class="card side-form">
+      <div class="card-head"><h2>Graph</h2></div>
+      <form id="viz-build" class="form-grid">
+        <label>Points <input name="n" type="number" min="10" max="6000" value="1500"></label>
+        <label>m <input name="m" type="number" min="2" max="32" value="6"></label>
+        <label>ef_construction <input name="ef_construction" type="number" min="1" value="48"></label>
+        <label>Clusters <input name="clusters" type="number" min="1" max="64" value="9"></label>
+        <button class="btn primary full" type="submit">Build graph</button>
+      </form>
+      <p class="hint" id="viz-graph-stats"></p>
+      <fieldset><legend>Search</legend>
+        <p class="hint">Click anywhere on the canvas to search from that point.</p>
+        <div class="form-grid">
+          <label>k <input id="viz-k" type="number" min="1" max="50" value="10"></label>
+          <label>ef <input id="viz-ef" type="number" min="1" max="500" value="24"></label>
+        </div>
+        <label>Filter: <span id="viz-filter-label">100% of points pass</span>
+          <input id="viz-filter" type="range" min="1" max="100" value="100"></label>
+        <label>Strategy
+          <select id="viz-strategy"><option>auto</option><option>filtered_traversal</option><option>two_hop</option><option>exact</option></select>
+        </label>
+        <label>Layer edges shown
+          <select id="viz-layer"><option value="0">Layer 0 (base)</option></select>
+        </label>
+        <label class="check-inline"><input type="checkbox" id="viz-animate" checked> Animate the traversal</label>
+      </fieldset>
+      <div class="viz-legend" aria-label="Legend">
+        <span><i class="sw sw-visit"></i>Scored during search</span>
+        <span><i class="sw sw-hop"></i>Hopped through, not scored (two-hop)</span>
+        <span><i class="sw sw-hit"></i>Returned by HNSW</span>
+        <span><i class="sw sw-exact"></i>True nearest neighbours (exact)</span>
+        <span><i class="sw sw-upper"></i>Node on an upper layer</span>
+      </div>
+    </div>
+    <div class="results-col">
+      <div class="card">
+        <div class="card-head"><h2>Hierarchical Navigable Small World graph</h2><span class="muted" id="viz-summary"></span></div>
+        <div class="stat-grid small" id="viz-stats"></div>
+        <div class="canvas-wrap"><canvas id="viz-canvas" width="900" height="900" aria-label="HNSW graph; click to search"></canvas></div>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="charts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

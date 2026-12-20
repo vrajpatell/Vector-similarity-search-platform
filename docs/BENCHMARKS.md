@@ -6,6 +6,15 @@
 
 `scored` = average vectors scored per query (distance computations), the main cost driver. `hot MB` = memory that must stay resident for fast search.
 
+> **Harness note.** These tables come from the first version of the harness: two single-threaded
+> warm-up passes, then one timed pass. The current harness (shared by the CLI and the web
+> console's benchmark lab) warms up on the measuring thread pool for at least 200 ms and times
+> each configuration for at least 400 ms. That removes a penalty on the first configuration
+> measured against each freshly built index, so QPS for fast configurations comes out somewhat
+> higher and steadier. Recall and `scored` are unaffected, with one exception: filtered `auto`
+> rows now fall back to exact whenever traversal returns fewer than k results. To reproduce on your
+> own hardware, run the CLI below or the **Standard** preset in the benchmark lab (`/_ui/#bench`).
+
 ## Unfiltered ANN: recall vs. throughput
 
 | index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |

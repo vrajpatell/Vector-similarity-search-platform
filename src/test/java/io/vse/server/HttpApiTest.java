@@ -132,4 +132,105 @@ class HttpApiTest {
     assertEquals(400, call("POST", "/i/_search", "{\"query\": {\"match\": {\"title\": \"x\"}}}").status());
     assertEquals("green", call("GET", "/_health", null).body().get("status").asText());
   }
+
+  @Test
+  void servesTheWebConsole() throws Exception {
+    HttpRequest root = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + api.port() + "/"))
+        .header("Accept", "text/html").build();
+    HttpResponse<String> r = http.send(root, HttpResponse.BodyHandlers.ofString());
+    assertEquals(302, r.statusCode());
+    assertEquals("/_ui/", r.headers().firstValue("Location").orElse(""));
+
+    for (String asset : new String[] {"/_ui/", "/_ui/app.js", "/_ui/charts.js", "/_ui/styles.css"}) {
+      HttpResponse<String> a = http.send(HttpRequest.newBuilder(
+          URI.create("http://127.0.0.1:" + api.port() + asset)).build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, a.statusCode(), asset);
+      assertFalse(a.body().isEmpty(), asset);
+    }
+    HttpResponse<String> html = http.send(HttpRequest.newBuilder(
+        URI.create("http://127.0.0.1:" + api.port() + "/_ui/")).build(), HttpResponse.BodyHandlers.ofString());
+    assertTrue(html.headers().firstValue("Content-Type").orElse("").startsWith("text/html"));
+    assertEquals(404, call("GET", "/_ui/../pom.xml", null).status());
+    assertEquals(404, call("GET", "/_ui/missing.js", null).status());
+    // without Accept: text/html, "/" stays the Elasticsearch-style info endpoint
+    assertEquals("vse", call("GET", "/", null).body().get("name").asText());
+  }
+
+  @Test
+  void demoCatalogueIsSearchable() throws Exception {
+    Resp demo = call("POST", "/_demo/products", "{\"n\": 600, \"dims\": 16, \"type\": \"hnsw\"}");
+    assertEquals(200, demo.status(), String.valueOf(demo.body()));
+    assertEquals(600, demo.body().get("docs").asInt());
+    Resp doc = call("GET", "/demo-products/_doc/p7", null);
+    assertEquals(16, doc.body().get("_source").get("vector").size());
+    String category = doc.body().get("_source").get("category").asText();
+    Resp hits = call("POST", "/demo-products/_search", "{\"knn\": {\"query_vector\": "
+        + doc.body().get("_source").get("vector") + ", \"k\": 5}, \"filter\": {\"term\": {\"category\": \""
+        + category + "\"}}, \"profile\": true}");
+    assertEquals(5, hits.body().get("hits").get("hits").size());
+    assertEquals("p7", hits.body().get("hits").get("hits").get(0).get("_id").asText());
+    hits.body().get("hits").get("hits").forEach(h ->
+        assertEquals(category, h.get("_source").get("category").asText()));
+  }
+
+  @Test
+  void hnswExplorerBuildsAndTracesASearch() throws Exception {
+    // searching before any graph exists is a state conflict, not a bad request
+    assertEquals(409, call("POST", "/_viz/hnsw/search", "{\"x\": 0.5, \"y\": 0.5}").status());
+    Resp g = call("POST", "/_viz/hnsw/build", "{\"n\": 400, \"m\": 6}");
+    assertEquals(200, g.status());
+    assertEquals(400, g.body().get("points").size());
+    assertEquals(400, g.body().get("attr").size());
+    assertTrue(g.body().get("edges").get(0).size() > 400);
+    Resp s = call("POST", "/_viz/hnsw/search", "{\"x\": 0.3, \"y\": 0.6, \"k\": 5, \"ef\": 40}");
+    assertEquals(5, s.body().get("hits").size());
+    assertEquals(s.body().get("scored").asInt(), countScored(s.body().get("trace")));
+    assertTrue(s.body().get("recall").asDouble() >= 0.8);
+    Resp f = call("POST", "/_viz/hnsw/search",
+        "{\"x\": 0.3, \"y\": 0.6, \"k\": 5, \"filter_fraction\": 0.2}");
+    java.util.Set<Integer> pass = new java.util.HashSet<>();
+    f.body().get("filter_matches").forEach(n -> pass.add(n.asInt()));
+    f.body().get("hits").forEach(h -> assertTrue(pass.contains(h.asInt())));
+  }
+
+  private static int countScored(JsonNode trace) {
+    int c = 0;
+    for (JsonNode step : trace) {
+      c += step.get(2).asInt();
+    }
+    return c;
+  }
+
+  @Test
+  void benchmarkJobsRunAndReportRows() throws Exception {
+    Resp defaults = call("GET", "/_bench/_defaults", null);
+    assertTrue(defaults.body().get("limits").get("cores").asInt() >= 1);
+    assertEquals(400, call("POST", "/_bench", "{\"n\": 999999999}").status());
+
+    Resp job = call("POST", "/_bench", """
+        {"n": 1500, "dims": 8, "queries": 20, "k": 5, "ef_search": [10, 40], "nprobes": [4],
+         "quantizations": ["int8"], "selectivities": [0.1], "strategies": ["auto", "two_hop"]}
+        """);
+    assertEquals(202, job.status(), String.valueOf(job.body()));
+    String id = job.body().get("id").asText();
+    JsonNode view = null;
+    for (int i = 0; i < 600; i++) {
+      view = call("GET", "/_bench/" + id, null).body();
+      String status = view.get("status").asText();
+      if (!status.equals("running") && !status.equals("queued")) {
+        break;
+      }
+      Thread.sleep(100);
+    }
+    assertEquals("done", view.get("status").asText(), String.valueOf(view.get("error")));
+    // exact + 2 HNSW ef + 1 IVF int8 nprobe + 2 filter strategies
+    assertEquals(6, view.get("rows").size());
+    JsonNode first = view.get("rows").get(0);
+    assertEquals("Exact", first.get("series").asText());
+    assertEquals(1.0, first.get("recall").asDouble(), 1e-9);
+    assertTrue(first.get("qps").asDouble() > 0);
+    assertTrue(first.has("scored_per_query") && first.has("hot_mb") && first.has("p99_ms"));
+    assertEquals(id, call("GET", "/_bench", null).body().get("jobs").get(0).get("id").asText());
+    assertEquals(404, call("GET", "/_bench/nope", null).status());
+  }
 }

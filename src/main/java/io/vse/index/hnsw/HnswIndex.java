@@ -66,10 +66,30 @@ public final class HnswIndex implements VectorIndex {
     }
   }
 
+  /**
+   * Observer of a search's traversal, for visualization and debugging. Never set on the hot
+   * path: {@link #search(float[], int, SearchParams, BitSet)} passes none.
+   */
+  public interface SearchTrace {
+    /**
+     * @param scored false when the node was only hopped through (two-hop traversal) without
+     *     computing its similarity
+     */
+    void visit(int node, int layer, boolean scored);
+  }
+
   /** Mutable per-search counters. */
   private static final class Stats {
     long visited;
     boolean budgetExceeded;
+    SearchTrace trace;
+
+    void scored(int node, int layer) {
+      visited++;
+      if (trace != null) {
+        trace.visit(node, layer, true);
+      }
+    }
   }
 
   public HnswIndex(int dims, VectorSimilarity similarity, HnswConfig config) {
@@ -273,6 +293,12 @@ public final class HnswIndex implements VectorIndex {
 
   @Override
   public TopDocs search(float[] query, int k, SearchParams params, BitSet filter) {
+    return search(query, k, params, filter, null);
+  }
+
+  /** Same as {@link #search(float[], int, SearchParams, BitSet)}, reporting every node visited. */
+  public TopDocs search(float[] query, int k, SearchParams params, BitSet filter,
+                        SearchTrace trace) {
     float[] q = similarity.prepare(checkDims(query));
     Entry ep = entry;
     if (ep == null || k <= 0) {
@@ -283,8 +309,9 @@ public final class HnswIndex implements VectorIndex {
 
     FilterStrategy strategy = FilterStrategy.FILTERED_TRAVERSAL;
     long visitBudget = Long.MAX_VALUE;
+    int matching = n;
     if (filter != null) {
-      int matching = filter.cardinality();
+      matching = filter.cardinality();
       if (matching == 0) {
         return TopDocs.empty("hnsw(filter matches nothing)");
       }
@@ -298,10 +325,11 @@ public final class HnswIndex implements VectorIndex {
     }
 
     Stats stats = new Stats();
+    stats.trace = trace;
     int[] buffer = new int[maxConn0 + 2];
     int cur = ep.node();
     float curScore = similarity.compare(q, vectors.get(cur));
-    stats.visited++;
+    stats.scored(cur, ep.level());
     for (int lc = ep.level(); lc > 0; lc--) {
       boolean changed = true;
       while (changed) {
@@ -309,7 +337,7 @@ public final class HnswIndex implements VectorIndex {
         int cnt = nodes.get(cur).layers[lc].copyTo(buffer);
         for (int i = 0; i < cnt; i++) {
           float s = similarity.compare(q, vectors.get(buffer[i]));
-          stats.visited++;
+          stats.scored(buffer[i], lc);
           if (s > curScore) {
             curScore = s;
             cur = buffer[i];
@@ -324,7 +352,12 @@ public final class HnswIndex implements VectorIndex {
         new IntHashSet(ef * 8), stats, visitBudget, buffer);
 
     String name = filter == null ? "hnsw" : "hnsw(" + strategy.name().toLowerCase() + ")";
-    if (stats.budgetExceeded) {
+    // A filtered traversal can strand itself in a region with no matching nodes (two-hop
+    // especially, when the query is far from everything that passes). The planner promised k
+    // results, so under AUTO a short result set falls back to a scan, like an exhausted budget.
+    boolean shortOfK = filter != null && params.filterStrategy() == FilterStrategy.AUTO
+        && results.size() < Math.min(k, matching);
+    if (stats.budgetExceeded || shortOfK) {
       TopDocs exact = ExactSearch.search(q, k, maxOrd.get(), vectors::get, similarity, filter,
           name + "->exact");
       return new TopDocs(exact.hits(), exact.visited() + stats.visited, exact.strategy());
@@ -371,7 +404,7 @@ public final class HnswIndex implements VectorIndex {
         continue;
       }
       float s = similarity.compare(q, vectors.get(ep));
-      stats.visited++;
+      stats.scored(ep, level);
       candidates.add(ep, s);
       if (accept == null || accept.get(ep)) {
         results.insertWithOverflow(ep, s, ef);
@@ -403,11 +436,15 @@ public final class HnswIndex implements VectorIndex {
           if (!visited.add(nb)) {
             continue;
           }
+          if (stats.trace != null) {
+            stats.trace.visit(nb, level, false);
+          }
           int cnt2 = nodes.get(nb).layers[level].copyTo(hopBuffer);
           for (int j = 0; j < cnt2; j++) {
             int nb2 = hopBuffer[j];
             if (accept.get(nb2) && visited.add(nb2)) {
-              minAccepted = consider(q, nb2, ef, accept, candidates, results, minAccepted, stats);
+              minAccepted = consider(q, nb2, level, ef, accept, candidates, results, minAccepted,
+                  stats);
             }
           }
           continue;
@@ -415,16 +452,17 @@ public final class HnswIndex implements VectorIndex {
         if (!visited.add(nb)) {
           continue;
         }
-        minAccepted = consider(q, nb, ef, accept, candidates, results, minAccepted, stats);
+        minAccepted = consider(q, nb, level, ef, accept, candidates, results, minAccepted, stats);
       }
     }
     return results;
   }
 
-  private float consider(float[] q, int node, int ef, BitSet accept, NeighborQueue candidates,
-                         NeighborQueue results, float minAccepted, Stats stats) {
+  private float consider(float[] q, int node, int level, int ef, BitSet accept,
+                         NeighborQueue candidates, NeighborQueue results, float minAccepted,
+                         Stats stats) {
     float s = similarity.compare(q, vectors.get(node));
-    stats.visited++;
+    stats.scored(node, level);
     if (s > minAccepted) {
       candidates.add(node, s);
       if (accept == null || accept.get(node)) {
@@ -461,6 +499,22 @@ public final class HnswIndex implements VectorIndex {
     return new IndexStats(count.get(), raw, graph, raw + graph,
         "hnsw(m=" + config.m() + ", ef_construction=" + config.efConstruction() + ", levels="
             + (topLevel + 1) + ", avg_degree0=" + String.format("%.1f", avgDegree0()) + ")");
+  }
+
+  /** Top layer of a node, or -1 if the ordinal is not indexed. */
+  public int level(int ord) {
+    Node node = nodes.get(ord);
+    return node == null ? -1 : node.level();
+  }
+
+  /** A copy of a node's neighbour list on {@code layer} (empty if it has no such layer). */
+  public int[] neighbors(int ord, int layer) {
+    Node node = nodes.get(ord);
+    if (node == null || layer > node.level()) {
+      return new int[0];
+    }
+    int[] buffer = new int[maxConn0 + 2];
+    return java.util.Arrays.copyOf(buffer, node.layers[layer].copyTo(buffer));
   }
 
   /** Largest out-degree on any layer relative to its cap; must never exceed 1.0. */

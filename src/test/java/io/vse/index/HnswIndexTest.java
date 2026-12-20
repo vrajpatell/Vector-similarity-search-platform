@@ -193,4 +193,61 @@ class HnswIndexTest {
     HnswIndex idx = new HnswIndex(3, VectorSimilarity.EUCLIDEAN, HnswConfig.DEFAULT);
     assertTrue(idx.search(new float[] {1, 2, 3}, 5, SearchParams.defaults(5), null).hits().isEmpty());
   }
+
+  @Test
+  void autoFallsBackToAScanWhenTheTraversalStrandsShortOfK() {
+    // Two far-apart clusters; the filter only passes points in the cluster the query is NOT in,
+    // so a filtered traversal that starts near the query finds nothing that passes.
+    java.util.Random rnd = new java.util.Random(5);
+    HnswIndex idx = new HnswIndex(8, VectorSimilarity.EUCLIDEAN, HnswConfig.of(8, 40));
+    BitSet farSide = new BitSet();
+    for (int i = 0; i < 4_000; i++) {
+      float[] v = new float[8];
+      for (int d = 0; d < 8; d++) {
+        v[d] = (float) rnd.nextGaussian();
+      }
+      v[0] += i % 2 == 0 ? 50 : -50;
+      idx.add(i, v);
+      if (i % 2 == 1 && i % 5 < 4) {
+        farSide.set(i); // 40% of the far cluster: 20% of all points, so AUTO plans two-hop
+      }
+    }
+    float[] q = new float[8];
+    q[0] = 50;
+    SearchParams p = SearchParams.defaults(10);
+    TopDocs auto = idx.search(q, 10, p, farSide);
+    assertEquals(10, auto.hits().size(), auto.strategy());
+    assertTrue(auto.strategy().endsWith("->exact"), auto.strategy());
+    auto.hits().forEach(h -> assertTrue(farSide.get(h.ord())));
+
+    // Forced strategies keep their raw behaviour: that is what the comparison views show.
+    TopDocs forced = idx.search(q, 10, p.withFilterStrategy(FilterStrategy.TWO_HOP), farSide);
+    assertTrue(forced.hits().size() <= 10);
+    assertTrue(forced.strategy().equals("hnsw(two_hop)"), forced.strategy());
+  }
+
+  @Test
+  void searchTraceReportsEveryScoredNode() {
+    float[][] all = TestData.clustered(2_050, DIMS, 21);
+    HnswIndex idx = new HnswIndex(DIMS, VectorSimilarity.COSINE, HnswConfig.DEFAULT);
+    for (int i = 0; i < 2_000; i++) {
+      idx.add(i, all[i]);
+    }
+    int[] scored = new int[1];
+    java.util.Set<Integer> seen = new java.util.HashSet<>();
+    TopDocs td = idx.search(all[2_010], 10, SearchParams.defaults(10), null, (node, layer, wasScored) -> {
+      if (wasScored) {
+        scored[0]++;
+      }
+      seen.add(node);
+      assertTrue(layer >= 0 && layer <= idx.level(node));
+    });
+    assertEquals(td.visited(), scored[0]);
+    td.hits().forEach(h -> assertTrue(seen.contains(h.ord())));
+    for (int layer = 0; layer <= idx.level(0); layer++) {
+      for (int nb : idx.neighbors(0, layer)) {
+        assertTrue(idx.level(nb) >= layer);
+      }
+    }
+  }
 }

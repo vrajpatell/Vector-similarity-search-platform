@@ -25,7 +25,8 @@ recall@10 vs Elasticsearch 8.17 (same data, m=16, ef_construction=100, num_candi
 | **Hybrid search** | BM25 inverted index plus reciprocal rank fusion or linear fusion, under the same filter |
 | **Storage** | Binary WAL (CRC32C framing, torn-tail truncation, group-commit fsync, `request`/`async` durability), atomic snapshots, parallel recovery, force merge to expunge deletes |
 | **API** | `PUT /{index}`, `_doc`, `_bulk` (NDJSON), `_search` with `knn` / `query.match` / `filter` / `rank.rrf`, `_flush`, `_forcemerge`, `_stats`, ES-shaped errors, `profile: true` |
-| **Evidence** | 59 tests (recall floors, concurrency, crash recovery, HTTP end to end), a benchmark harness, and a side-by-side comparison with real Elasticsearch |
+| **Web console** | Built-in UI at `/_ui/`: a search playground, a benchmark lab that runs recall/QPS/memory sweeps on the server and charts them live, and an HNSW explorer that animates a real traversal on a 2-D graph |
+| **Evidence** | 65 tests (recall floors, concurrency, crash recovery, HTTP end to end), a benchmark harness, and a side-by-side comparison with real Elasticsearch |
 
 ## Quick start
 
@@ -36,6 +37,8 @@ mvn -q package            # builds target/vse.jar and runs the tests
 ```bash
 java -jar target/vse.jar --port 9400 --data ./data
 ```
+
+Then open **http://localhost:9400/** in a browser (it redirects to the web console at `/_ui/`).
 
 ```bash
 ./scripts/demo.sh         # guided tour against a running server
@@ -85,6 +88,24 @@ filter cardinality.
 Documents are JSON objects. `vector` and `text` are reserved; every other top-level scalar (or array
 of scalars) is a filterable field (`term`, `terms`, `range`, `exists`, `bool`).
 
+## Web console
+
+The server ships a dependency-free web UI (plain HTML, CSS and JavaScript under
+`src/main/resources/ui/`, served from the jar) so the engine can be explored without writing a
+request by hand:
+
+| Tab | What it does |
+|---|---|
+| **Overview** | Live index stats, and a one-click loader for a synthetic product catalogue (`POST /_demo/products`) whose vectors, titles and fields agree, so kNN, BM25 and hybrid fusion all have real structure |
+| **Search playground** | Build a query from a document ("more like this"), a random vector and/or text; add `term` / `range` / `exists` filters; pick `k`, `num_candidates`, filter strategy, `nprobe` and RRF or linear fusion. Results show the `profile` (strategy executed, vectors scored, filter matches). **Compare filter strategies** runs the same query under each forced strategy and reports cost and recall against exact. Copy any request as `curl` |
+| **Benchmark lab** | Configure a run (data size, dimensions, spread, HNSW `m` / `ef_construction`, `ef` and `nprobe` sweeps, quantizations, filter selectivities and strategies) or pick a preset. It runs on the server as a background job (`POST /_bench`) and streams rows into a recall-vs-QPS chart, filtered-search cost and recall charts, a resident-memory chart and a table (copy as Markdown or download JSON) |
+| **HNSW explorer** | Builds a 2-D HNSW graph (`POST /_viz/hnsw/build`) and draws its layers. Click anywhere to search: the traversal is animated from the server's trace (`POST /_viz/hnsw/search`), with HNSW hits and the exact nearest neighbours overlaid. The filter slider shows filtered traversal, two-hop and the planner's fallback to exact |
+
+Supporting endpoints: `GET /_bench/_defaults` (default spec plus server limits), `GET /_bench`
+(recent jobs), `GET /_bench/{id}` (status, progress and rows), `DELETE /_bench/{id}` (cancel).
+One benchmark runs at a time (a second returns `409`), and specs are capped at 200k vectors,
+1,024 dims and 40M values so a single request cannot exhaust the server.
+
 ## Benchmarks
 
 Full tables are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Run them yourself:
@@ -124,9 +145,10 @@ src/main/java/io/vse/
   search/        Filter DSL, HybridFusion (RRF, linear), request/response
   engine/        SearchIndex (per-index concurrency, filters, recovery), SearchEngine
   storage/       DocumentCodec, WriteAheadLog, SnapshotStore
-  server/        HttpApi, RequestParser, Main
+  server/        HttpApi, RequestParser, Main, BenchmarkJobs, HnswExplorer, DemoData
+src/main/resources/ui/  web console (index.html, app.js, charts.js, styles.css)
   es/            ElasticsearchClient, EsCompare
-  bench/         Benchmark, Datasets (synthetic, .fvecs)
+  bench/         BenchmarkSpec, BenchmarkRunner, Benchmark (CLI), Datasets (synthetic, .fvecs)
 docs/            DESIGN.md (architecture & trade-offs), BENCHMARKS.md
 ```
 

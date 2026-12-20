@@ -138,7 +138,11 @@ rejected nodes (cost blows up), and at extreme selectivity the matching subgraph
 materialized bitsets. It also enforces a **visit budget**: if traversal has scored as many
 vectors as an exact scan of the filter would, it abandons the graph and finishes exactly. That
 caps worst-case latency at "exact search over the matches", independent of how badly the graph
-and the predicate correlate.
+and the predicate correlate. Under `AUTO` it also falls back to exact when traversal returns
+fewer than `min(k, matches)` results. That happens when the query sits far from everything that
+passes the filter, so a two-hop search stalls in a neighbourhood with no matches (the playground's
+"camp stove, filtered to shoes" query shows this). Forced strategies keep their raw behaviour so
+the comparison views stay honest.
 
 Measured on 100k×128 (see `docs/BENCHMARKS.md`): at 5% selectivity `two_hop` scores 15× fewer
 vectors than `filtered_traversal` (1,408 vs 21,493) for 6× the QPS. At 0.5%, pure `two_hop`
@@ -208,19 +212,25 @@ disk.
 Elasticsearch-compatible where it matters for muscle memory: `PUT /{index}`, `_doc`, `_bulk`
 (NDJSON), `_search` with `knn` (`query_vector`, `k`, `num_candidates`, `filter`), `query.match`,
 `rank.rrf`, ES-shaped errors (`{"error": {"type", "reason"}, "status"}`), plus `profile: true`
-returning the chosen ANN strategy and vectors scored. HTTP uses the JDK server with **one virtual
+returning the chosen ANN strategy and vectors scored. The same server hosts the web console
+(`/_ui/`), benchmark jobs (`/_bench`, run one at a time on a background thread with server-side
+size limits) and the HNSW explorer (`/_viz/hnsw/*`, which records a `SearchTrace` callback of
+every node scored or passed through). HTTP uses the JDK server with **one virtual
 thread per request**, so requests blocking on fsync or the maintenance lock never starve a fixed
 pool.
 
 ## 8. Testing and evaluation
 
-- 59 unit/integration tests: numerical kernels against naive implementations, recall floors per
+- 65 unit/integration tests: numerical kernels against naive implementations, recall floors per
   similarity and index type, concurrency (parallel build + interleaved search, parallel
   writers/readers), crash recovery (WAL replay, torn tails, corrupted bytes, snapshot CRC), and the
   HTTP API end to end.
 - `io.vse.bench.Benchmark`: recall@k, QPS, p50/p99, *vectors scored per query* (a
   hardware-independent cost metric) and resident memory, over synthetic clustered data or real
-  `.fvecs` sets (SIFT1M, GIST1M).
+  `.fvecs` sets (SIFT1M, GIST1M). Each configuration is warmed up on the same thread pool it is
+  measured on (at least 200 ms) and then timed for at least 400 ms, so a fresh index is not
+  billed for JIT and heap warm-up. The CLI and the web console's benchmark lab share one runner
+  (`BenchmarkRunner`).
 - `io.vse.es.EsCompare` indexes identical data into Elasticsearch (`hnsw`, `int8_hnsw`,
   `bbq_hnsw`, …) and reports recall/latency side by side. CI runs it against an ES service
   container.
