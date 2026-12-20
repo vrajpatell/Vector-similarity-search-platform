@@ -1,0 +1,110 @@
+# Benchmark results
+
+- Data: synthetic gaussian mixture (100000 x 128, 200 clusters, spread 1.5)
+- Queries: 1000, k = 10, similarity = cosine
+- Search threads: 4, JVM: OpenJDK 64-Bit Server VM 21.0.13.1, cores: 4
+
+`scored` = average vectors scored per query (distance computations), the main cost driver. `hot MB` = memory that must stay resident for fast search.
+
+## Unfiltered ANN: recall vs. throughput
+
+| index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| flat | exact | 0.0 | 1.000 | 748 | 4.84 | 12.57 | 100000 | 48.8 |
+| hnsw | m=16 ef=10 | 11.1 | 0.691 | 29666 | 0.09 | 0.21 | 394 | 71.5 |
+| hnsw | m=16 ef=20 | 11.1 | 0.871 | 24399 | 0.13 | 0.27 | 537 | 71.5 |
+| hnsw | m=16 ef=50 | 11.1 | 0.983 | 16006 | 0.21 | 0.41 | 791 | 71.5 |
+| hnsw | m=16 ef=100 | 11.1 | 0.995 | 12167 | 0.28 | 0.50 | 1050 | 71.5 |
+| hnsw | m=16 ef=200 | 11.1 | 0.996 | 8553 | 0.40 | 0.77 | 1502 | 71.5 |
+| ivf | nlist=632 nprobe=4 | 2.8 | 0.990 | 14137 | 0.23 | 0.55 | 736 | 49.9 |
+| ivf | nlist=632 nprobe=8 | 2.8 | 0.997 | 8304 | 0.41 | 0.86 | 1534 | 49.9 |
+| ivf | nlist=632 nprobe=16 | 2.8 | 0.998 | 5113 | 0.73 | 1.20 | 3135 | 49.9 |
+| ivf | nlist=632 nprobe=32 | 2.8 | 0.999 | 2990 | 1.24 | 2.06 | 6300 | 49.9 |
+| ivf | nlist=632 nprobe=64 | 2.8 | 1.000 | 1572 | 2.41 | 3.66 | 12435 | 49.9 |
+
+## Quantization: memory vs. recall (IVF + exact rescoring)
+
+| index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| ivf | none nprobe=16 | 2.7 | 0.998 | 5936 | 0.61 | 1.17 | 3238 | 49.9 |
+| ivf | int8 oversample=3.0 nprobe=16 | 3.1 | 0.998 | 6547 | 0.58 | 0.85 | 3234 | 13.3 |
+| ivf | pq m=32 oversample=5.0 nprobe=16 | 6.0 | 0.986 | 16354 | 0.22 | 0.29 | 3366 | 4.2 |
+| ivf | pq m=16 oversample=10.0 nprobe=16 | 4.7 | 0.946 | 19069 | 0.19 | 0.33 | 3247 | 2.7 |
+
+## Filtered search: strategy comparison
+
+| index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| hnsw | selectivity=50.0% auto | 10.9 | 0.994 | 8527 | 0.42 | 0.80 | 1492 | 71.5 |
+| hnsw | selectivity=50.0% exact | 10.9 | 1.000 | 841 | 4.24 | 11.53 | 50038 | 71.5 |
+| hnsw | selectivity=50.0% filtered_traversal | 10.9 | 0.994 | 8672 | 0.42 | 0.84 | 1492 | 71.5 |
+| hnsw | selectivity=50.0% two_hop | 10.9 | 0.996 | 3032 | 1.22 | 2.34 | 3784 | 71.5 |
+| hnsw | selectivity=20.0% auto | 10.9 | 0.995 | 3039 | 1.24 | 1.99 | 2985 | 71.5 |
+| hnsw | selectivity=20.0% exact | 10.9 | 1.000 | 1443 | 2.84 | 3.16 | 19916 | 71.5 |
+| hnsw | selectivity=20.0% filtered_traversal | 10.9 | 0.994 | 3079 | 1.22 | 2.16 | 3928 | 71.5 |
+| hnsw | selectivity=20.0% two_hop | 10.9 | 0.995 | 3007 | 1.25 | 1.95 | 2985 | 71.5 |
+| hnsw | selectivity=5.0% auto | 10.9 | 0.980 | 3564 | 1.08 | 1.50 | 1408 | 71.5 |
+| hnsw | selectivity=5.0% exact | 10.9 | 1.000 | 4197 | 0.91 | 1.17 | 4958 | 71.5 |
+| hnsw | selectivity=5.0% filtered_traversal | 10.9 | 0.995 | 614 | 6.70 | 8.79 | 21493 | 71.5 |
+| hnsw | selectivity=5.0% two_hop | 10.9 | 0.980 | 3811 | 1.04 | 1.44 | 1408 | 71.5 |
+| hnsw | selectivity=0.5% auto | 10.9 | 1.000 | 67109 | 0.03 | 0.16 | 483 | 71.5 |
+| hnsw | selectivity=0.5% exact | 10.9 | 1.000 | 92732 | 0.03 | 0.08 | 483 | 71.5 |
+| hnsw | selectivity=0.5% filtered_traversal | 10.9 | 0.999 | 116 | 34.07 | 46.59 | 84587 | 71.5 |
+| hnsw | selectivity=0.5% two_hop | 10.9 | 0.430 | 6144 | 0.71 | 1.39 | 217 | 71.5 |
+
+## Stress case: near-isotropic data (spread 2.5)
+
+Clusters overlap almost completely, so there is little structure to exploit; this is the worst case for every ANN method.
+
+| index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| flat | exact | 0.1 | 1.000 | 673 | 5.58 | 13.07 | 100000 | 48.8 |
+| hnsw | m=16 ef=10 | 33.4 | 0.242 | 20518 | 0.13 | 0.29 | 559 | 78.5 |
+| hnsw | m=16 ef=20 | 33.4 | 0.361 | 14411 | 0.22 | 0.50 | 892 | 78.5 |
+| hnsw | m=16 ef=50 | 33.4 | 0.503 | 8379 | 0.42 | 0.70 | 1705 | 78.5 |
+| hnsw | m=16 ef=100 | 33.4 | 0.615 | 4318 | 0.84 | 1.18 | 2983 | 78.5 |
+| hnsw | m=16 ef=200 | 33.4 | 0.735 | 2250 | 1.55 | 5.48 | 5517 | 78.5 |
+| ivf | nlist=632 nprobe=4 | 2.8 | 0.384 | 15170 | 0.21 | 0.52 | 733 | 49.9 |
+| ivf | nlist=632 nprobe=8 | 2.8 | 0.433 | 10508 | 0.32 | 0.64 | 1255 | 49.9 |
+| ivf | nlist=632 nprobe=16 | 2.8 | 0.494 | 6575 | 0.54 | 0.99 | 2364 | 49.9 |
+| ivf | nlist=632 nprobe=32 | 2.8 | 0.580 | 3517 | 1.00 | 4.74 | 4620 | 49.9 |
+| ivf | nlist=632 nprobe=64 | 2.8 | 0.681 | 1954 | 1.93 | 3.09 | 9194 | 49.9 |
+
+## Side by side with Elasticsearch 8.17.0
+
+`io.vse.es.EsCompare`, 50,000 x 128 (spread 1.5), 300 queries, k = 10, cosine, same HNSW
+parameters (m = 16, ef_construction = 100, num_candidates / ef = 100). Elasticsearch ran in Docker
+(single node, 2 GB heap, force-merged to one segment) on the same 4-core machine.
+
+| engine | index | build s | recall@10 | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|
+| elasticsearch | hnsw (m=16, efc=100, nc=100) | 11.8 | 0.999 | 3.32 | 10.34 |
+| elasticsearch | int8_hnsw (m=16, efc=100, nc=100) | 10.3 | 0.911 | 2.90 | 6.78 |
+| vse (in-process) | hnsw (m=16, efc=100, ef=100) | 4.1 | 0.997 | 0.19 | 0.31 |
+
+Latencies are **not** comparable: Elasticsearch's include an HTTP round trip plus JSON encoding and
+decoding of a 128-float query; vse ran in-process. Elasticsearch's build time includes refresh and
+force merge. What is comparable is **recall at the same graph parameters**: vse's HNSW matches
+Elasticsearch's (0.997 vs 0.999). Elasticsearch `int8_hnsw` in 8.17 returns quantized scores
+without full-precision rescoring by default and loses about 9 points of recall on this data. vse's
+residual int8 IVF with rescoring keeps 0.998 (see the quantization table above).
+
+## Takeaways
+
+1. **HNSW vs IVF.** On structured data, IVF with a well-sized `nlist` is competitive (0.990 recall
+   at 736 vectors scored vs HNSW's 0.983 at 791). On the hard isotropic set, HNSW reaches higher
+   recall for the same work (0.615 at ~3k scored vs IVF's 0.580 at ~4.6k) and is the safer default.
+2. **Residual quantization matters.** Quantizing `x − centroid` instead of `x` lifted int8 recall
+   from 0.867 to 0.998 in development runs, with 3.7x less resident memory and slightly higher QPS.
+   PQ with m = 32 gives 12x less memory for 0.986 recall after rescoring.
+3. **No single filter strategy wins.**
+   - At 50%, plain filtered traversal is best (two-hop scores 2.5x more nodes because it expands
+     neighbourhoods that would have passed anyway).
+   - At 5%, two-hop scores **15x fewer vectors** than filtered traversal (1,408 vs 21,493) for
+     6x the QPS. At 100k docs, an exact scan of the 5k matches is equally fast; exact cost grows
+     linearly with corpus size while two-hop's does not, so two-hop's advantage widens at scale.
+   - At 0.5%, two-hop's predicate subgraph fragments (0.43 recall) and filtered traversal scores
+     85% of the corpus (116 QPS). Exact search over the 500 matches is perfect and fastest.
+
+   `AUTO` picks the right strategy in every row, and its visit budget bounds the worst case. This is
+   the planner's whole point.

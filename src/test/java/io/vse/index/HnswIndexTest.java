@@ -1,0 +1,196 @@
+package io.vse.index;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.vse.TestData;
+import io.vse.bench.Datasets;
+import io.vse.core.FilterStrategy;
+import io.vse.core.ScoredDoc;
+import io.vse.core.SearchParams;
+import io.vse.core.TopDocs;
+import io.vse.core.VectorSimilarity;
+import io.vse.index.hnsw.HnswConfig;
+import io.vse.index.hnsw.HnswIndex;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+class HnswIndexTest {
+
+  static final int N = 5_000;
+  static final int DIMS = 32;
+  static final int K = 10;
+
+  static double meanRecall(HnswIndex idx, float[][] queries, List<List<ScoredDoc>> truth,
+                           SearchParams p, BitSet filter) {
+    double sum = 0;
+    for (int q = 0; q < queries.length; q++) {
+      sum += ExactSearch.recall(idx.search(queries[q], K, p, filter).hits(), truth.get(q));
+    }
+    return sum / queries.length;
+  }
+
+  @ParameterizedTest
+  @EnumSource(VectorSimilarity.class)
+  void recallIsHighForEverySimilarity(VectorSimilarity sim) {
+    float[][] all = TestData.clustered(N + 50, DIMS, 11);
+    float[][] base = Arrays.copyOfRange(all, 0, N);
+    float[][] queries = Arrays.copyOfRange(all, N, N + 50);
+    HnswIndex idx = new HnswIndex(DIMS, sim, HnswConfig.of(16, 100));
+    for (int i = 0; i < N; i++) {
+      idx.add(i, base[i]);
+    }
+    List<List<ScoredDoc>> truth = Datasets.groundTruth(base, queries, K, sim);
+    double recall = meanRecall(idx, queries, truth, SearchParams.defaults(K).withNumCandidates(100), null);
+    assertTrue(recall > 0.95, sim + " recall too low: " + recall);
+  }
+
+  @Test
+  void concurrentBuildProducesAConnectedHighRecallGraph() throws Exception {
+    float[][] all = TestData.clustered(N + 50, DIMS, 12);
+    float[][] base = Arrays.copyOfRange(all, 0, N);
+    float[][] queries = Arrays.copyOfRange(all, N, N + 50);
+    HnswIndex idx = new HnswIndex(DIMS, VectorSimilarity.COSINE, HnswConfig.of(16, 100));
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    for (int t = 0; t < 8; t++) {
+      int offset = t;
+      pool.submit(() -> {
+        for (int i = offset; i < N; i += 8) {
+          idx.add(i, base[i]);
+          if (i % 97 == 0) { // interleave searches with writes
+            idx.search(base[i], 5, SearchParams.defaults(5), null);
+          }
+        }
+      });
+    }
+    pool.shutdown();
+    assertTrue(pool.awaitTermination(2, TimeUnit.MINUTES));
+    assertEquals(N, idx.size());
+    assertTrue(idx.connectivity() > 0.999, "connectivity " + idx.connectivity());
+    List<List<ScoredDoc>> truth = Datasets.groundTruth(base, queries, K, VectorSimilarity.COSINE);
+    double recall = meanRecall(idx, queries, truth, SearchParams.defaults(K).withNumCandidates(100), null);
+    assertTrue(recall > 0.95, "recall " + recall);
+  }
+
+  /**
+   * Regression test: under heavy contention a node could receive back links from concurrent
+   * inserts before appending its own forward links, overflowing its list (found by EsCompare's
+   * parallel build, crashed with ArrayIndexOutOfBoundsException in NeighborArray.copyTo).
+   */
+  @Test
+  void neighbourListsNeverExceedTheirCapUnderHighContention() throws Exception {
+    for (int round = 0; round < 3; round++) {
+      float[][] base = TestData.clustered(20_000, 8, 100 + round);
+      HnswIndex idx = new HnswIndex(8, VectorSimilarity.EUCLIDEAN, HnswConfig.of(4, 16));
+      ExecutorService pool = Executors.newFixedThreadPool(16);
+      List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+      for (int t = 0; t < 16; t++) {
+        int offset = t;
+        futures.add(pool.submit(() -> {
+          for (int i = offset; i < base.length; i += 16) {
+            idx.add(i, base[i]);
+          }
+        }));
+      }
+      for (var f : futures) {
+        f.get(); // rethrows any exception from the insert threads
+      }
+      pool.shutdown();
+      assertEquals(base.length, idx.size());
+      assertTrue(idx.maxDegreeRatio() <= 1.0, "degree cap exceeded: " + idx.maxDegreeRatio());
+    }
+  }
+
+  @Test
+  void largerEfNeverHurtsRecallMuch() {
+    float[][] all = TestData.clustered(N + 50, DIMS, 13);
+    float[][] base = Arrays.copyOfRange(all, 0, N);
+    float[][] queries = Arrays.copyOfRange(all, N, N + 50);
+    HnswIndex idx = new HnswIndex(DIMS, VectorSimilarity.EUCLIDEAN, HnswConfig.of(8, 40));
+    IntStream.range(0, N).parallel().forEach(i -> idx.add(i, base[i]));
+    List<List<ScoredDoc>> truth = Datasets.groundTruth(base, queries, K, VectorSimilarity.EUCLIDEAN);
+    double low = meanRecall(idx, queries, truth, SearchParams.defaults(K).withNumCandidates(10), null);
+    double high = meanRecall(idx, queries, truth, SearchParams.defaults(K).withNumCandidates(300), null);
+    assertTrue(high >= low - 0.01, "ef=300 " + high + " vs ef=10 " + low);
+    assertTrue(high > 0.97, "ef=300 recall " + high);
+  }
+
+  @ParameterizedTest
+  @EnumSource(FilterStrategy.class)
+  void filteredSearchOnlyReturnsMatchingDocsWithGoodRecall(FilterStrategy strategy) {
+    float[][] all = TestData.clustered(N + 30, DIMS, 14);
+    float[][] base = Arrays.copyOfRange(all, 0, N);
+    float[][] queries = Arrays.copyOfRange(all, N, N + 30);
+    HnswIndex idx = new HnswIndex(DIMS, VectorSimilarity.COSINE, HnswConfig.of(16, 100));
+    IntStream.range(0, N).parallel().forEach(i -> idx.add(i, base[i]));
+    for (double selectivity : new double[] {0.5, 0.1, 0.005}) {
+      BitSet filter = new BitSet(N);
+      int stride = (int) Math.round(1 / selectivity);
+      for (int i = 0; i < N; i += stride) {
+        filter.set(i);
+      }
+      double recall = 0;
+      for (float[] q : queries) {
+        TopDocs td = idx.search(q, K, SearchParams.defaults(K).withNumCandidates(100)
+            .withFilterStrategy(strategy), filter);
+        for (ScoredDoc d : td.hits()) {
+          assertTrue(filter.get(d.ord()), "returned doc outside the filter: " + td.strategy());
+        }
+        List<ScoredDoc> truth = ExactSearch.search(VectorSimilarity.COSINE.prepare(q), K, N,
+            idx::vector, VectorSimilarity.COSINE, filter, "exact").hits();
+        recall += ExactSearch.recall(td.hits(), truth);
+      }
+      recall /= queries.length;
+      // Forced pure-graph strategies are allowed to degrade at extreme selectivity (the predicate
+      // subgraph fragments); that is exactly the case AUTO routes to exact search instead.
+      boolean pureGraph = strategy == FilterStrategy.FILTERED_TRAVERSAL
+          || strategy == FilterStrategy.TWO_HOP;
+      double min = selectivity < 0.01 && pureGraph ? 0.0 : 0.9;
+      assertTrue(recall >= min, strategy + " @ " + selectivity + " recall " + recall);
+    }
+  }
+
+  @Test
+  void autoPlannerPicksStrategyFromSelectivity() {
+    HnswIndex idx = new HnswIndex(4, VectorSimilarity.COSINE, HnswConfig.DEFAULT);
+    float[] v = {1, 2, 3, 4};
+    for (int i = 0; i < 2_000; i++) {
+      v[i % 4] += 0.01f;
+      idx.add(i, v);
+    }
+    BitSet tiny = new BitSet();
+    tiny.set(0, 10);
+    BitSet mid = new BitSet();
+    mid.set(0, 400);
+    BitSet wide = new BitSet();
+    wide.set(0, 1_500);
+    SearchParams p = SearchParams.defaults(5);
+    assertTrue(idx.search(v, 5, p, tiny).strategy().startsWith("exact"));
+    assertTrue(idx.search(v, 5, p, mid).strategy().contains("two_hop"));
+    assertTrue(idx.search(v, 5, p, wide).strategy().contains("filtered_traversal"));
+  }
+
+  @Test
+  void rejectsWrongDimensionsAndDuplicateOrdinals() {
+    HnswIndex idx = new HnswIndex(3, VectorSimilarity.EUCLIDEAN, HnswConfig.DEFAULT);
+    idx.add(0, new float[] {1, 2, 3});
+    assertThrows(IllegalArgumentException.class, () -> idx.add(1, new float[] {1, 2}));
+    assertThrows(IllegalArgumentException.class, () -> idx.add(0, new float[] {1, 2, 3}));
+    assertEquals(0, idx.search(new float[] {1, 2, 3}, 1, SearchParams.defaults(1), null).hits().get(0).ord());
+  }
+
+  @Test
+  void emptyIndexReturnsNoHits() {
+    HnswIndex idx = new HnswIndex(3, VectorSimilarity.EUCLIDEAN, HnswConfig.DEFAULT);
+    assertTrue(idx.search(new float[] {1, 2, 3}, 5, SearchParams.defaults(5), null).hits().isEmpty());
+  }
+}

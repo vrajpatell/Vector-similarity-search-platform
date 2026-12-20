@@ -1,0 +1,23 @@
+# vse alongside a single-node Elasticsearch for side-by-side comparison (EsCompare).
+services:
+  vse:
+    build: .
+    ports: ["9400:9400"]
+    volumes: ["vse-data:/data"]
+
+  elasticsearch:
+    image: elasticsearch:8.17.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports: ["9200:9200"]
+    volumes: ["es-data:/usr/share/elasticsearch/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      retries: 30
+
+volumes:
+  vse-data:
+  es-data:
