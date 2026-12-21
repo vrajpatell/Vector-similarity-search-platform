@@ -17,16 +17,29 @@ class ApiError extends Error {
   }
 }
 
-async function api(method, path, body) {
+/* The API key lives in sessionStorage only: never in the URL, never in localStorage. */
+const KEY_SLOT = "vse.apiKey";
+
+async function api(method, path, body, retried = false) {
   const init = { method, headers: {} };
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = typeof body === "string" ? body : JSON.stringify(body);
   }
+  const key = sessionStorage.getItem(KEY_SLOT);
+  if (key) init.headers["Authorization"] = `Bearer ${key}`;
   const res = await fetch(path, init);
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (res.status === 401 && !retried) {
+    if (key) sessionStorage.removeItem(KEY_SLOT);
+    const entered = window.prompt("This server requires an API key (sent as a Bearer token and kept for this tab only):");
+    if (entered && entered.trim()) {
+      sessionStorage.setItem(KEY_SLOT, entered.trim());
+      return api(method, path, body, true);
+    }
+  }
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
 }
@@ -165,6 +178,10 @@ async function loadDemo(e) {
   e.preventDefault();
   const f = new FormData(e.target);
   const body = { n: +f.get("n"), dims: +f.get("dims"), type: f.get("type") };
+  if (indices.some((i) => i.index === "demo-products")) {
+    if (!window.confirm("Replace the existing demo-products index? It stays searchable until the new one is ready.")) return;
+    body.replace = true;
+  }
   const status = $("#demo-status");
   const btn = e.target.querySelector("button");
   btn.disabled = true;

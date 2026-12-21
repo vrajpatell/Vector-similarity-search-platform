@@ -16,6 +16,9 @@ import io.vse.engine.SearchEngine;
 import io.vse.engine.SearchIndex;
 import io.vse.search.SearchRequest;
 import io.vse.search.SearchResponse;
+import io.vse.server.security.Permission;
+import io.vse.server.security.Principal;
+import io.vse.server.security.Security;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -80,9 +83,17 @@ public final class HttpApi implements AutoCloseable {
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final BenchmarkJobs benchmarks = new BenchmarkJobs();
   private final HnswExplorer explorer = new HnswExplorer();
+  private final Security security;
 
+  /** An unauthenticated API: for tests, embedding and loopback-only servers. */
   public HttpApi(SearchEngine engine, String host, int port) throws IOException {
+    this(engine, host, port, Security.open());
+  }
+
+  public HttpApi(SearchEngine engine, String host, int port, Security security)
+      throws IOException {
     this.engine = engine;
+    this.security = security;
     this.server = HttpServer.create(new InetSocketAddress(host, port), 256);
     server.createContext("/", this::handle);
     server.setExecutor(executor);
@@ -118,6 +129,14 @@ public final class HttpApi implements AutoCloseable {
     Response response;
     try {
       response = route(ex);
+    } catch (Security.Denied e) {
+      if (e.status == 401) {
+        ex.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"vse\"");
+      }
+      // Never log the Authorization header: only the route and the reason.
+      LOG.log(System.Logger.Level.INFO, "denied " + ex.getRequestMethod() + " "
+          + ex.getRequestURI().getRawPath() + ": " + e.getMessage());
+      response = error(e.status, e.type, e.getMessage());
     } catch (SearchEngine.IndexNotFoundException e) {
       response = error(404, "index_not_found_exception", e.getMessage());
     } catch (SearchEngine.IndexAlreadyExistsException e) {
@@ -173,16 +192,29 @@ public final class HttpApi implements AutoCloseable {
           "tagline", "You Know, for Vectors"));
     }
     String first = parts[0];
+    // Public: liveness and the console's static files (the console sends the API key itself).
+    if (first.equals("_health") || (first.equals("_cluster") && parts.length > 1)) {
+      return ok(Map.of("status", "green", "number_of_indices", engine.all().size()));
+    }
     if (first.equals("_ui")) {
       if (parts.length == 1 && !ex.getRequestURI().getRawPath().endsWith("/")) {
         return new Response(302, new Redirect("/_ui/"));
       }
       return asset(parts.length == 1 ? "index.html" : parts[1]);
     }
+    Principal who = security.authenticate(ex.getRequestHeaders().getFirst("Authorization"));
+    if (first.equals("_security") && parts.length == 2 && parts[1].equals("_authenticate")) {
+      security.authorize(who, Permission.READ, null);
+      return ok(Map.of("username", who.name(), "mode", security.mode().name().toLowerCase(),
+          "permissions", who.permissions().stream().map(p -> p.name().toLowerCase()).toList(),
+          "indices", who.indices()));
+    }
     if (first.equals("_bench")) {
+      security.authorize(who, Permission.BENCH, null);
       return bench(ex, method, parts);
     }
     if (first.equals("_viz") && parts.length == 3 && parts[1].equals("hnsw") && method.equals("POST")) {
+      security.authorize(who, Permission.BENCH, null);
       return switch (parts[2]) {
         case "build" -> ok(explorer.build(body(ex)));
         case "search" -> ok(explorer.search(body(ex)));
@@ -190,16 +222,20 @@ public final class HttpApi implements AutoCloseable {
       };
     }
     if (first.equals("_demo") && parts.length == 2 && parts[1].equals("products") && method.equals("POST")) {
+      security.authorize(who, Permission.MANAGE, null); // refuse before reading the body
       JsonNode b = body(ex);
-      return ok(DemoData.load(engine, b.path("index").asText("demo-products"),
-          b.path("n").asInt(5_000), b.path("dims").asInt(64), b.path("type").asText("hnsw")));
-    }
-    if (first.equals("_health") || (first.equals("_cluster") && parts.length > 1)) {
-      return ok(Map.of("status", "green", "number_of_indices", engine.all().size()));
+      String target = b.path("index").asText("demo-products");
+      security.authorize(who, Permission.MANAGE, target);
+      return ok(DemoData.load(engine, target, b.path("n").asInt(5_000), b.path("dims").asInt(64),
+          b.path("type").asText("hnsw"), b.path("replace").asBoolean(false)));
     }
     if (first.equals("_cat") && parts.length > 1 && parts[1].equals("indices")) {
+      security.authorize(who, Permission.READ, null);
       ArrayNode arr = json.createArrayNode();
       for (SearchIndex idx : engine.all()) {
+        if (!security.visible(who, idx.name())) {
+          continue;
+        }
         ObjectNode n = arr.addObject();
         n.put("index", idx.name());
         n.put("docs.count", idx.docCount());
@@ -209,10 +245,14 @@ public final class HttpApi implements AutoCloseable {
       return ok(arr);
     }
     if (first.equals("_stats")) {
+      security.authorize(who, Permission.READ, null);
       ObjectNode n = json.createObjectNode();
       long vectorBytes = 0;
       long metadataBytes = 0;
       for (var e : engine.snapshot().entrySet()) {
+        if (!security.visible(who, e.getKey())) {
+          continue;
+        }
         Map<String, Object> st = e.getValue().stats();
         vectorBytes += ((Number) ((Map<?, ?>) st.get("vectors")).get("hot_bytes")).longValue();
         metadataBytes += ((Number) ((Map<?, ?>) st.get("metadata")).get("estimated_bytes"))
@@ -234,6 +274,8 @@ public final class HttpApi implements AutoCloseable {
 
     String index = first;
     if (parts.length == 1) {
+      security.authorize(who, method.equals("PUT") || method.equals("DELETE")
+          ? Permission.MANAGE : Permission.READ, index);
       return switch (method) {
         case "PUT" -> {
           engine.create(index, IndexSettings.fromJson(body(ex)));
@@ -257,6 +299,8 @@ public final class HttpApi implements AutoCloseable {
     }
 
     String action = parts[1];
+    // Authorize before looking the index up, so a caller cannot probe which indices exist.
+    security.authorize(who, permission(action, method), index);
     SearchIndex idx = engine.get(index);
     return switch (action) {
       case "_doc" -> doc(ex, idx, method, parts.length > 2 ? parts[2] : null);
@@ -273,6 +317,17 @@ public final class HttpApi implements AutoCloseable {
       case "_stats" -> ok(idx.stats());
       case "_count" -> ok(Map.of("count", idx.docCount()));
       default -> error(400, "invalid_request", "unknown action [" + action + "]");
+    };
+  }
+
+  /** The permission an index-level action needs. */
+  static Permission permission(String action, String method) {
+    return switch (action) {
+      case "_doc" -> method.equals("GET") || method.equals("HEAD") ? Permission.READ
+          : Permission.WRITE;
+      case "_bulk", "_flush" -> Permission.WRITE;
+      case "_forcemerge" -> Permission.MANAGE;
+      default -> Permission.READ; // _search, _stats, _count, and unknown actions (400 later)
     };
   }
 
