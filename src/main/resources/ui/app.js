@@ -121,14 +121,17 @@ async function pollHealth() {
 
 /* ------------------------------------------------------------------ overview */
 
-let indices = []; // [{index, type, dims, docs, hotBytes}]
+let indices = []; // [{index, type, dims, docs, hotBytes, metaBytes}]
+let nodeMemory = null; // /_stats "node.memory", absent on servers older than v0.2
 let serverLimits = null;
 
 async function loadIndices() {
   const [cat, stats] = await Promise.all([api("GET", "/_cat/indices"), api("GET", "/_stats")]);
+  nodeMemory = stats.node?.memory ?? null;
   indices = cat.map((c) => ({
     index: c.index, type: c.type, dims: c.dims, docs: c["docs.count"],
     hotBytes: stats.indices?.[c.index]?.vectors?.hot_bytes ?? 0,
+    metaBytes: stats.indices?.[c.index]?.metadata?.estimated_bytes ?? 0,
     description: stats.indices?.[c.index]?.vectors?.index ?? "",
   })).sort((a, b) => a.index.localeCompare(b.index));
   renderIndices();
@@ -139,20 +142,23 @@ async function loadIndices() {
 function renderIndices() {
   const body = $("#indices-table tbody");
   if (!indices.length) {
-    body.innerHTML = `<tr><td colspan="6" class="muted">No indices yet. Load the demo catalogue to create one.</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="muted">No indices yet. Load the demo catalogue to create one.</td></tr>`;
   } else {
     body.innerHTML = indices.map((i) =>
       `<tr><td>${esc(i.index)}</td><td title="${esc(i.description)}">${esc(i.type)}</td><td class="num">${fmtInt(i.dims)}</td>` +
       `<td class="num">${fmtInt(i.docs)}</td><td class="num">${fmtMb(i.hotBytes / 1048576)}</td>` +
+      `<td class="num">${fmtMb(i.metaBytes / 1048576)}</td>` +
       `<td class="num"><a href="#playground" data-search="${esc(i.index)}">Search</a></td></tr>`).join("");
   }
   const docs = indices.reduce((s, i) => s + i.docs, 0);
   const mb = indices.reduce((s, i) => s + i.hotBytes, 0) / 1048576;
+  const metaMb = indices.reduce((s, i) => s + i.metaBytes, 0) / 1048576;
+  const heap = nodeMemory ? `JVM heap ${fmtMb(nodeMemory.heap_used_bytes / 1048576)} of ${fmtMb(nodeMemory.heap_max_bytes / 1048576)} MB` : "vectors + index structures";
   $("#overview-stats").innerHTML =
     stat("Indices", fmtInt(indices.length), indices.map((i) => i.index).slice(0, 3).join(", ") || "none yet") +
-    stat("Documents", fmtCompact(docs), "across all indices") +
-    stat("Resident memory", `${fmtMb(mb)} MB`, "vectors + index structures") +
-    stat("CPU cores", serverLimits ? String(serverLimits.cores) : "–", "available to searches and benchmarks");
+    stat("Documents", fmtCompact(docs), serverLimits ? `across all indices · ${serverLimits.cores} CPU cores` : "across all indices") +
+    stat("Vector memory", `${fmtMb(mb)} MB`, heap) +
+    stat("Metadata memory", `${fmtMb(metaMb)} MB`, "filter postings, estimated");
 }
 
 async function loadDemo(e) {

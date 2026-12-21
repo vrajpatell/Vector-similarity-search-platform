@@ -109,6 +109,12 @@ class HttpApiTest {
     JsonNode stats = call("GET", "/products/_stats", null).body();
     assertEquals(2, stats.at("/docs/count").asInt());
     assertEquals(0, stats.at("/docs/deleted").asInt());
+    assertTrue(stats.at("/metadata/estimated_bytes").asLong() > 0, stats.toString());
+    JsonNode node = call("GET", "/_stats", null).body().at("/node/memory");
+    assertTrue(node.at("/heap_used_bytes").asLong() > 0, node.toString());
+    assertTrue(node.at("/vectors_hot_bytes").asLong() > 0, node.toString());
+    assertEquals(stats.at("/metadata/estimated_bytes").asLong(),
+        node.at("/metadata_estimated_bytes").asLong());
 
     assertEquals(1, call("GET", "/_cat/indices", null).body().size());
     assertEquals(200, call("DELETE", "/products", null).status());

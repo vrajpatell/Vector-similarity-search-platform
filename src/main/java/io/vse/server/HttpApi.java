@@ -210,8 +210,23 @@ public final class HttpApi implements AutoCloseable {
     }
     if (first.equals("_stats")) {
       ObjectNode n = json.createObjectNode();
-      engine.snapshot().forEach((name, idx) -> n.set(name, json.valueToTree(idx.stats())));
-      return ok(Map.of("indices", n));
+      long vectorBytes = 0;
+      long metadataBytes = 0;
+      for (var e : engine.snapshot().entrySet()) {
+        Map<String, Object> st = e.getValue().stats();
+        vectorBytes += ((Number) ((Map<?, ?>) st.get("vectors")).get("hot_bytes")).longValue();
+        metadataBytes += ((Number) ((Map<?, ?>) st.get("metadata")).get("estimated_bytes"))
+            .longValue();
+        n.set(e.getKey(), json.valueToTree(st));
+      }
+      var heap = java.lang.management.ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+      Map<String, Object> memory = new java.util.LinkedHashMap<>();
+      memory.put("heap_used_bytes", heap.getUsed());
+      memory.put("heap_committed_bytes", heap.getCommitted());
+      memory.put("heap_max_bytes", heap.getMax());
+      memory.put("vectors_hot_bytes", vectorBytes);
+      memory.put("metadata_estimated_bytes", metadataBytes);
+      return ok(Map.of("indices", n, "node", Map.of("memory", memory)));
     }
     if (first.startsWith("_")) {
       return error(400, "invalid_request", "unknown endpoint [/" + first + "]");

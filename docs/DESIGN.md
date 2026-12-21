@@ -47,7 +47,7 @@ benchmarkable.
  │  RW lock: ops share READ; flush/force-merge/close take WRITE          │
  │                                                                     │
  │  id → ord map   docs (PagedArray)   tombstones (ConcurrentBitSet)   │
- │  keyword postings (field → value → ConcurrentBitSet)                │
+ │  MetadataIndex: keyword/numeric/presence postings (PostingList)     │
  │  VectorIndex:  FlatIndex | HnswIndex | IvfIndex(+SQ/PQ)             │
  │  Bm25Index                                                          │
  │  WriteAheadLog (group commit)  +  SnapshotStore (atomic rename)     │
@@ -164,6 +164,45 @@ strategy or within noise of it in all twelve size/selectivity combinations measu
 The thresholds (`exact_selectivity`, `two_hop_selectivity`, `exact_cost_ratio`) are index
 settings. A natural follow-up is to calibrate `exact_cost_ratio` online from the `profile` output
 (vectors scored and time per strategy) instead of a constant.
+
+### 3.4 Metadata postings (`engine/MetadataIndex`, `util/PostingList`)
+
+Filters are answered from three posting maps:
+
+- **Keyword**: field → normalized value → postings, for `term` and `terms`. 42, 42.0 and "42"
+  share one key.
+- **Numeric**: field → `ConcurrentSkipListMap<Double, postings>`, for `range`. Only JSON numbers
+  are indexed, which is exactly what the range filter compares.
+- **Presence**: field → postings, for `exists`.
+
+Each posting list is a `PostingList`. It picks the smallest of three representations:
+
+| representation | holds | cost |
+|---|---|---|
+| single | one ordinal, inline | ~40 B |
+| sparse | unsorted `int[]`, grows 1.5x | 4 B per ordinal |
+| dense | `ConcurrentBitSet` of 8 KiB pages | 8 KiB per 65,536-ordinal page touched |
+
+A list promotes from sparse to dense when the array's next growth would exceed the pages its
+ordinal range spans. Every list therefore stays within about 1.5x of its cheapest form. A
+property test checks this for random sizes and spans. Compressed bitmaps (Roaring-style
+containers) would only help between the two regimes, where the array already costs at most about
+two pages, so they were not added.
+
+**Concurrency.** Bulk indexing applies documents in parallel, so ordinals arrive out of order.
+Single and sparse lists are updated under the list's monitor. Promotion runs under that monitor
+too: it copies every ordinal into the new bit set and only then publishes it through a `volatile`
+field. A writer that saw a non-dense list re-checks under the monitor, so no add can land in an
+array that has already been copied. Dense lists are written lock-free with CAS. Readers take the
+same path: lock-free when dense, otherwise under the monitor.
+
+**Deletes.** Postings are append-only. Updates and deletes tombstone the old ordinal, filters are
+masked by the tombstone set, and force merge rebuilds the maps from live documents.
+
+Before v0.2 every value was a `ConcurrentBitSet`, and the first write paid a 16 KiB directory
+page plus an 8 KiB bit page. 100k unique values cost 2.4 GB; they now cost 7 MB (see
+`docs/BENCHMARKS.md`). Per-index figures are reported under `metadata` in `/{index}/_stats`, and
+node totals, next to JVM heap, under `node.memory` in `/_stats`.
 
 ## 4. Text and hybrid search
 

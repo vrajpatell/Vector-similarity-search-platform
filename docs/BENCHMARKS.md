@@ -92,6 +92,86 @@ With the old rule, `auto` ran two-hop in the 5k/20%, 20k/20%, 20k/5% and 100k/5%
 recall instead of 5.0–5.6K at 1.000. At 100k/20% (about 20,000 matches) the graph is still
 cheaper, and `auto` keeps using it.
 
+## Metadata memory: adaptive postings (v0.2)
+
+Before v0.2 every distinct metadata value had its own paged bit set, which cost about 25 KB the
+first time a value was seen, however few documents carried it. A field of unique SKUs or prices
+across 100k documents therefore held about 2.4 GB of heap. v0.2 stores each value as a single
+inline ordinal, then as a compact `int[]`, and switches to a bitmap only once the array would be
+larger (see DESIGN.md). Numeric values also go into a sorted map, so range filters visit only the
+values inside the range.
+
+Measured with `io.vse.bench.MetadataMemoryBench`. It measures retained heap after full GCs
+(SerialGC, one JVM per workload) against a baseline index holding the same documents with one
+shared value, so the figures are the cost of the **index** over the distinct values. Field strings
+and boxes are held outside the index and are not counted. Baseline: `main` at a453156. Same
+machine (4 vCPU, OpenJDK 21.0.13), same day. Raw output:
+[`results/metadata-memory-main-a453156.json`](results/metadata-memory-main-a453156.json),
+[`results/metadata-memory-v0.2.0-dev.json`](results/metadata-memory-v0.2.0-dev.json).
+
+| kind | docs | distinct values | main MB | v0.2 MB | main B/value | v0.2 B/value | reduction | main build ms | v0.2 build ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| keyword | 1,000 | 1,000 | 23.6 | 0.07 | 24,719 | 75 | 99.7% | 3 | 0 |
+| keyword | 10,000 | 10,000 | 237.9 | 0.74 | 24,943 | 77 | 99.7% | 164 | 3 |
+| keyword | 100,000 | 1,000 | 31.4 | 0.50 | 32,944 | 522 | 98.4% | 76 | 34 |
+| keyword | 100,000 | 10,000 | 317.7 | 1.43 | 33,308 | 149 | 99.6% | 386 | 36 |
+| keyword | 100,000 | 100,000 | 2,389.3 | 7.10 | 25,053 | 74 | 99.7% | 3,674 | 49 |
+| numeric | 1,000 | 1,000 | 23.6 | 0.21 | 24,767 | 217 | 99.1% | 3 | 1 |
+| numeric | 10,000 | 10,000 | 238.3 | 2.14 | 24,991 | 224 | 99.1% | 162 | 13 |
+| numeric | 100,000 | 1,000 | 31.5 | 1.04 | 32,992 | 1,091 | 96.7% | 86 | 107 |
+| numeric | 100,000 | 10,000 | 318.1 | 3.51 | 33,357 | 367 | 98.9% | 410 | 130 |
+| numeric | 100,000 | 100,000 | 2,393.9 | 21.2 | 25,101 | 222 | 99.1% | 3,566 | 181 |
+
+`numeric` rows include the new sorted range index on top of the keyword postings, which is why
+they cost about 3x a keyword value. Every workload clears the 90% target (lowest: 96.7%). Build
+time for numeric fields with few distinct values is slightly higher (107 vs 86 ms at 100k x 1,000)
+because of skip-list inserts. Everywhere else it is lower, because the old layout allocated and
+zeroed 24 KB per new value.
+
+Filter latency, median microseconds of a search whose only real work is the filter (100k docs).
+Sub-10 µs figures are at timer resolution:
+
+| kind | docs | distinct | filter | main µs | v0.2 µs |
+|---|---:|---:|---|---:|---:|
+| keyword | 100,000 | 1,000 | `term_unique` | 29 | 4 |
+| keyword | 100,000 | 1,000 | `terms_8` | 82 | 8 |
+| keyword | 100,000 | 1,000 | `exists` | 670 | 7 |
+| keyword | 100,000 | 10,000 | `term_unique` | 12 | 4 |
+| keyword | 100,000 | 10,000 | `terms_8` | 81 | 7 |
+| keyword | 100,000 | 10,000 | `exists` | 824 | 7 |
+| keyword | 100,000 | 100,000 | `term_unique` | 11 | 3 |
+| keyword | 100,000 | 100,000 | `terms_8` | 63 | 6 |
+| keyword | 100,000 | 100,000 | `exists` | 830 | 7 |
+| numeric | 100,000 | 1,000 | `range_50pct` | 922 | 83 |
+| numeric | 100,000 | 1,000 | `range_20pct` | 854 | 35 |
+| numeric | 100,000 | 1,000 | `range_5pct` | 839 | 11 |
+| numeric | 100,000 | 1,000 | `range_0_5pct` | 668 | 5 |
+| numeric | 100,000 | 1,000 | `exists` | 512 | 7 |
+| numeric | 100,000 | 10,000 | `range_50pct` | 1,080 | 174 |
+| numeric | 100,000 | 10,000 | `range_20pct` | 1,010 | 49 |
+| numeric | 100,000 | 10,000 | `range_5pct` | 988 | 15 |
+| numeric | 100,000 | 10,000 | `range_0_5pct` | 984 | 7 |
+| numeric | 100,000 | 10,000 | `exists` | 819 | 7 |
+| numeric | 100,000 | 100,000 | `range_50pct` | 931 | 943 |
+| numeric | 100,000 | 100,000 | `range_20pct` | 1,599 | 375 |
+| numeric | 100,000 | 100,000 | `range_5pct` | 1,592 | 92 |
+| numeric | 100,000 | 100,000 | `range_0_5pct` | 902 | 16 |
+| numeric | 100,000 | 100,000 | `exists` | 705 | 7 |
+
+Narrow ranges get the largest speed-up (56x to 140x at 0.5%) because v0.2 visits only the values
+in range. A 50% range over 100k unique values is no faster: it still visits 50k postings, about
+the cost of the old full scan. `exists` now reads one presence posting instead of scanning every
+document.
+
+Reproduce:
+
+```bash
+mvn -B -ntp -q package -DskipTests
+mvn -B -ntp -q dependency:build-classpath -Dmdep.outputFile=cp.txt
+java -cp target/classes:$(cat cp.txt) io.vse.bench.MetadataMemoryBench --out metadata.json
+# baseline: run the same file against main in a worktree, with --xmx 10g (main needs ~2.5 GB)
+```
+
 ## Stress case: near-isotropic data (spread 2.5)
 
 Clusters overlap almost completely, so there is little structure to exploit; this is the worst case for every ANN method.
