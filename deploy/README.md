@@ -13,8 +13,19 @@ The deployment uses the same Java search implementation as the standalone server
 
 ## Deployment and verification
 
-Use a Vercel project with the Other framework preset and the repository root as the project root. From a clean checkout of this branch run `vercel deploy --prod` with the appropriate project selected. The vercel.json settings drive the build. A file-based deployment is a snapshot. Rebuild it for subsequent revisions.
+See [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md) for the build script, the manual CI workflow
+(`.github/workflows/deploy-demo.yml`: build, deploy without the domain, verify with
+`deploy/verify.mjs`, then promote), rollback, and the limits that apply. A local check:
 
-On Linux x86-64, run `bash deploy/build.sh` to build and test the same package. Use a clean working copy with Node 22+, curl and tar. The script downloads Corretto 21 and Maven 3.9.9 when needed, verifies vendor checksums, runs Maven verification, packages a reduced Java runtime and tests the adapter. The JDK follows the current Corretto 21 release. The generated public and runtime folders are disposable. The standalone server still uses the original jar console and supports writes.
+```bash
+bash deploy/build.sh                    # tests, runtime, console copy, adapter smoke test
+node deploy/verify.mjs https://<deployment> 0.2.0-SNAPSHOT
+```
 
-The hosted API permits reads of the synthetic indexes, bounded searches, small benchmarks and graph exploration. Index administration, document writes, arbitrary data loading, maintenance and deletion are unavailable. Benchmark limits include 5,000 vectors, 64 dimensions, 120 queries, 18 sweep configurations and one active run per instance. There is no global quota across instances. Monitor usage before promoting the site to a large audience. For private collections, run the standalone server behind authentication with dedicated persistent storage and backups.
+The hosted API permits reads of the synthetic indexes, bounded searches, small benchmarks, graph
+exploration, the health probes and `/_metrics`. Index administration, document writes, arbitrary
+data loading, maintenance and deletion are unavailable. They are refused both by the adapter's
+allowlist and by the engine, which runs in read-only mode with the `demo` limits. Rate limits
+apply per visitor within an instance; there is no global quota across instances. For private
+collections, run the standalone server (`deploy/standalone/`) with API keys, persistent storage
+and backups.

@@ -26,18 +26,19 @@ Every flag has an environment variable: `VSE_SECURITY`, `VSE_API_KEYS_FILE`, `VS
 
 | permission | routes | reader | writer | admin |
 |---|---|:-:|:-:|:-:|
-| read | `_search`, `GET _doc`, `GET/HEAD /{index}`, `_stats`, `_count`, `_cat/indices`, `/_stats`, `_security/_authenticate` | ✓ | ✓ | ✓ |
+| read | `_search`, `GET _doc`, `GET/HEAD /{index}`, `_stats`, `_count`, `_cat/indices`, `/_stats`, `/_metrics`, `_security/_authenticate` | ✓ | ✓ | ✓ |
 | write | `PUT/POST/DELETE _doc`, `_bulk`, `_flush` | | ✓ | ✓ |
-| manage | `PUT/DELETE /{index}`, `_forcemerge`, `POST /_demo/products` | | | ✓ |
+| manage | `PUT/DELETE /{index}`, `_forcemerge`, `POST /_demo/products`, `/_backup/*` | | | ✓ |
 | bench | `/_bench`, `/_viz/hnsw/*` | | | ✓ |
 
-Always public: `GET /`, `/_health`, `/_cluster/health` and the console's static files under
+Always public: `GET /`, `/_health`, `/_health/live`, `/_health/ready`, `/_cluster/health` and the
+console's static files under
 `/_ui/`. The console asks for a key when the API answers 401. It keeps the key in
 `sessionStorage` for that tab only.
 
 **Index patterns.** Each key lists patterns such as `["logs-*"]`, where `*` matches any run of
 characters. A request on an index outside the key's patterns gets `403` *before* the index is
-looked up, so a key cannot probe which other indices exist. `_cat/indices` and `/_stats` list
+looked up, so a key cannot probe which other indices exist. `_cat/indices`, `/_stats` and `/_metrics` list
 only the indices the key may read.
 
 **Responses.** A missing or invalid key returns `401` with `WWW-Authenticate: Bearer realm="vse"`.

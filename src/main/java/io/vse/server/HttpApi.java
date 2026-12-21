@@ -43,6 +43,9 @@ import java.util.concurrent.Executors;
  * <pre>
  *   GET    /                         cluster info
  *   GET    /_health                  health
+ *   GET    /_health/live             liveness (always 200 while the process serves)
+ *   GET    /_health/ready            readiness (503 while draining or an index is unavailable)
+ *   GET    /_metrics                 Prometheus text, filtered to the indices the key can read
  *   GET    /_cat/indices             index list
  *   PUT    /{index}                  create index (settings body)
  *   GET    /{index}                  settings + stats
@@ -66,6 +69,13 @@ import java.util.concurrent.Executors;
  *   POST   /_viz/hnsw/build          build a 2-D graph for the explorer
  *   POST   /_viz/hnsw/search         traced search on that graph
  *   POST   /_demo/products           load a synthetic product catalogue
+ *
+ *   GET    /_backup                  list backups
+ *   PUT    /_backup/{name}           verified backup of the given (or all managed) indices
+ *   GET    /_backup/{name}           verify a backup's checksums
+ *   POST   /_backup/{name}/_restore  restore one index under a new name (never overwrites)
+ *
+ *   Permissions per route, and the full DSL: docs/API.md.
  * </pre>
  */
 public final class HttpApi implements AutoCloseable {

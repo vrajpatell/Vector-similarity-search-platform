@@ -118,7 +118,7 @@ Select a profile with `--limits default|demo` (`VSE_LIMITS`). A `read-only` serv
 | query vector dims | must equal the index's | same | `400` |
 | HNSW `m` / `ef_construction`, IVF `nlist` at index creation | 128 / 2,048 / 65,536 | 32 / 200 / 1,024 | `400` |
 | heap after GC (circuit breaker) | 92% | 85% | `429 circuit_breaking_exception` for writes, index creation, benchmarks, demo loads, restores. Searches, reads and deletes continue |
-| expensive operations per client per minute | 30 | 6 | `429` + `Retry-After` (benchmarks, explorer, demo load, force merge, backup, restore) |
+| expensive operations per client per minute | 30 | 6 | `429` + `Retry-After` (benchmarks, explorer graph builds, demo load, force merge, backup, restore) |
 | all API requests per client per minute | off | 600 | `429` + `Retry-After` |
 | concurrent force merges | 1 | 1 | `429` |
 | benchmark jobs | 1 running | 1 running | `409` while one runs |
@@ -139,3 +139,28 @@ dims ≤ 64, n × dims ≤ 320,000, ≤ 120 queries, ≤ 18 configurations, one 
 
 **Not bounded yet:** a single search has no wall-clock timeout. Its cost is bounded by
 `num_candidates`, `k` and the index size, but an exact scan of a large index runs to completion.
+
+## Observability
+
+| what | how |
+|---|---|
+| correlation | every response has `X-Request-Id` (yours if it is a short token, else generated); log lines written while serving the request carry it, and 500 bodies quote it |
+| logs | `--log-format json` (`VSE_LOG_FORMAT`): one JSON object per line with `ts`, `level`, `logger`, `message`, `request_id`, `fields`, `error`, `stack` |
+| access log | `--access-log true` (`VSE_ACCESS_LOG`): method, path, route class, status, `took_ms`. Never query strings, headers or bodies |
+| metrics | `GET /_metrics` (Prometheus text; needs `read`; lists only indices the key can read). Reference and alert suggestions: [API.md](API.md#metrics), [DEPLOYMENT.md](DEPLOYMENT.md#operating-it) |
+| liveness | `GET /_health/live`: 200 while the process serves HTTP |
+| readiness | `GET /_health/ready`: 503 while an index is unavailable or the node is draining |
+
+### Shutdown
+
+On SIGTERM the server:
+
+1. Turns readiness off, so load balancers stop sending new requests.
+2. Lets requests in flight finish, for up to `--shutdown-grace-s` (default 10 s;
+   `VSE_SHUTDOWN_GRACE_S`).
+3. Stops the listener and flushes every index: a snapshot, then the WAL is truncated.
+
+Give the process manager at least the grace period plus the flush time before it sends SIGKILL.
+A SIGKILL is still safe: acknowledged writes are in the WAL (see the durability table above), and
+recovery replays them.
+

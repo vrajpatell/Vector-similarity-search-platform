@@ -29,7 +29,7 @@ benchmarkable.
 - An **Elasticsearch-compatible** API subset, so existing clients and habits transfer.
 - Reproducible **benchmarks** for every performance claim.
 
-### Non-goals (v0.1)
+### Non-goals (v0.2)
 - Distribution (sharding, replication). The single-index design is deliberately shard-shaped; see §9.
 - Index persistence without a rebuild (the graph is rebuilt on recovery; see §6.3).
 - Full query DSL / analyzers.
@@ -326,14 +326,52 @@ found, as Elasticsearch reports; for hybrid the union), not the number returned.
 size limits) and the HNSW explorer (`/_viz/hnsw/*`, which records a `SearchTrace` callback of
 every node scored or passed through). HTTP uses the JDK server with **one virtual
 thread per request**, so requests blocking on fsync or the maintenance lock never starve a fixed
-pool.
+pool. The server turns on `TCP_NODELAY` (`sun.net.httpserver.nodelay`): with Nagle's algorithm on,
+a response written in two segments waits for the client's delayed ACK, which added ~40 ms to
+every keep-alive request (measured; `HttpApiTest.keepAliveSearchesAreNotDelayedByNagle`).
+
+### 7.1 Security and limits
+
+Authentication and authorization happen in `HttpApi.route` before any index lookup. Each route
+maps to one permission (`read`, `write`, `manage`, `bench`), and a key's index patterns are
+checked against the path's index, so a key cannot learn which other indices exist. Resource
+limits are per process (`Limits`):
+- semaphores with bounded queue waits for searches and writes
+- token buckets per client for expensive operations and, in the demo profile, all requests
+- an after-GC heap circuit breaker that pauses writes but keeps reads and deletes
+- caps on request size, result windows and construction parameters
+
+See [SECURITY.md](SECURITY.md) and [OPERATIONS.md](OPERATIONS.md#resource-limits).
+
+### 7.2 Observability
+
+The request lifecycle in `HttpApi.handle`:
+1. Assign or accept a request id and bind it to the serving thread (`Logging`).
+2. Route and map exceptions to Elasticsearch-shaped errors; a 500 carries only the id.
+3. Record a latency observation in a fixed-bucket histogram per **route class** (`Metrics`).
+   Classes, not raw paths, keep label cardinality bounded.
+4. Optionally write an access-log line.
+
+`/_metrics` renders the counters plus JVM, disk and per-index gauges (WAL size, snapshot count,
+failures and age) in Prometheus text format. Readiness (`/_health/ready`) is separate from
+liveness (`/_health/live`), so an orchestrator can drain a node (on shutdown, or while an index
+is unavailable) without restarting it.
 
 ## 8. Testing and evaluation
 
-- 73 unit/integration tests: numerical kernels against naive implementations, recall floors per
-  similarity and index type, concurrency (parallel build + interleaved search, parallel
-  writers/readers), crash recovery (WAL replay, torn tails, corrupted bytes, snapshot CRC), and the
-  HTTP API end to end.
+- Unit and integration tests (`mvn verify`), including:
+  - numerical kernels against naive implementations
+  - recall floors per similarity and index type
+  - concurrency: parallel build with interleaved search, parallel writers and readers
+  - crash recovery: WAL replay, torn tails, corrupted bytes, snapshot CRC, and a SIGKILLed
+    child JVM over several rounds
+  - a brute-force reference for every metadata filter through updates, deletes, flushes and
+    restarts
+  - authorization route by route
+  - resource limits, and the HTTP API end to end
+- `io.vse.bench.ReportBench` / `ReportValidator`: the machine-readable report CI gates on
+  (recall@1/10/100 against exact top-100 ground truth, latency percentiles, working set, heap,
+  GC share) and the planner validation matrix. Recall is gated; QPS is advisory.
 - `io.vse.bench.Benchmark`: recall@k, QPS, p50/p99, *vectors scored per query* (a
   hardware-independent cost metric) and resident memory, over synthetic clustered data or real
   `.fvecs` sets (SIFT1M, GIST1M). Each configuration is warmed up on the same thread pool it is
@@ -341,8 +379,8 @@ pool.
   billed for JIT and heap warm-up. The CLI and the web console's benchmark lab share one runner
   (`BenchmarkRunner`).
 - `io.vse.es.EsCompare` indexes identical data into Elasticsearch (`hnsw`, `int8_hnsw`,
-  `bbq_hnsw`, …) and reports recall/latency side by side. CI runs it against an ES service
-  container.
+  `bbq_hnsw`, …) and, with `--vse`, into a running vse server through the same HTTP client and
+  requests, so latencies are comparable. CI runs it against an ES service container.
 
 ## 9. Path to distribution (*future work*)
 
@@ -366,7 +404,11 @@ follows the Elasticsearch model:
 
 ## 11. Open questions
 
-- Should `AUTO` thresholds adapt per index from observed profiles?
+- Should `AUTO` thresholds adapt per index from observed profiles? The v0.2 planner matrix
+  ([BENCHMARKS.md](BENCHMARKS.md)) shows where the static `exact_cost_ratio × ef × m` rule
+  loses throughput.
+- A wall-clock budget per search (today a search is bounded by `num_candidates` and index size,
+  not time).
 - Is it worth a `keep_pruned_connections` option for HNSW on highly clustered data? (Connectivity
   is ≥ 0.9999 in benchmarks; `_forcemerge` rebuilds the graph.)
 - Asymmetric SQ for HNSW (int8 graph + float rescoring), as in ES `int8_hnsw`.
