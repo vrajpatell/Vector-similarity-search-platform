@@ -28,7 +28,7 @@ dependency is Jackson.
 | **Security & limits** | API keys with roles and index patterns, read-only mode, refusal to listen on a network unauthenticated; per-process limits with backpressure (429 + `Retry-After`), a heap circuit breaker and a disk watermark |
 | **Operations** | Prometheus `/_metrics`, liveness/readiness probes, request ids, JSON logs, draining shutdown, verified backups and isolated restore, damaged indices isolated instead of discarded |
 | **Web console** | Built-in UI at `/_ui/`: a search playground, a benchmark lab that runs recall/QPS/memory sweeps on the server and charts them live, and an HNSW explorer that animates a real traversal on a 2-D graph |
-| **Evidence** | 140 tests (recall floors, concurrency, SIGKILL crash recovery, a brute-force filter reference, authorization route by route, limits, HTTP end to end), a CI-gated benchmark report, and an equal-path comparison with real Elasticsearch |
+| **Evidence** | Tests (recall floors, concurrency, SIGKILL crash recovery, a brute-force filter reference, authorization route by route, limits, HTTP end to end), a CI-gated benchmark report, and an equal-path comparison with real Elasticsearch |
 
 ## Quick start
 
@@ -152,7 +152,7 @@ java -cp target/vse.jar io.vse.bench.Benchmark --base sift_base.fvecs --query si
 ```
 
 ```bash
-java -cp target/vse.jar io.vse.es.EsCompare --es http://localhost:9200 --vse http://localhost:9400
+java -cp target/vse.jar io.vse.es.EsCompare --es http://localhost:9200 --vse http://localhost:9400 --clients 1,4,8 --queries 300
 ```
 
 Selected v0.2 results:

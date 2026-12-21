@@ -5,6 +5,9 @@ import { accessSync, constants, cpSync, chmodSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+import { createQuota } from '../deploy/quota.mjs';
+
+const reserve = createQuota(process.env);
 let worker, graphKey, graphQueue = Promise.resolve(), busy = false;
 function start() {
   if (worker) return worker;
@@ -85,6 +88,7 @@ async function graph(path,b) {
   const result = graphQueue.then(async()=>{
     const build = path.endsWith('/build');
     if (build || graphKey!==key) {
+      await reserve('expensive');
       const g = await call('/_viz/hnsw/build',spec);
       graphKey = key;
       if (build) return g;
@@ -109,6 +113,7 @@ async function benchmark(b) {
     b.selectivities.length*b.strategies.length<=18,'Choose at most 18 benchmark configurations');
   busy=true;
   try {
+    await reserve('expensive');
     let job = await call('/_bench',{...b,oversample:4,filter_ef:80});
     const end = Date.now()+32000;
     while (['queued','running'].includes(job.status) || !job.rows) {
@@ -133,6 +138,7 @@ async function handle(req,res) {
     const route = url.searchParams.get('path');
     const path = route ? '/'+route.replace(/^\//,'') : url.pathname;
     if (req.method==='GET' && read.test(path)) {
+      if (!path.startsWith('/_health')) await reserve('requests');
       const data = await call(path);
       if (typeof data === 'string') {
         res.setHeader('Content-Type','text/plain; version=0.0.4; charset=utf-8');
@@ -147,6 +153,7 @@ async function handle(req,res) {
     check(req.headers['content-type']?.split(';')[0]==='application/json','Send JSON');
     const body = req.body;
     check(body && typeof body==='object' && !Array.isArray(body) && JSON.stringify(body).length<=16384);
+    await reserve('requests');
     if (path==='/_bench') return res.json(await benchmark(body));
     if (path.startsWith('/_viz/')) return res.json(await graph(path,body));
     limits(body,{size:100});

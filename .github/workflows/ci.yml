@@ -57,6 +57,7 @@ jobs:
         run: |
           java -cp target/vse.jar io.vse.bench.ReportValidator bench-report.json bench/thresholds.json
           java -cp target/vse.jar io.vse.bench.ReportValidator bench-planner.json bench/thresholds-planner.json
+      - run: python3 bench/check-planner.py bench-planner.json 20000x64
       - name: Summary
         if: always()
         run: |
@@ -68,6 +69,57 @@ jobs:
         with:
           name: benchmark-reports
           path: bench-*.json
+          if-no-files-found: error
+
+  demo-quota:
+    name: Shared demo quota (Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test deploy/quota.test.mjs
+        env:
+          QUOTA_TEST_CONTAINER: ${{ job.services.redis.id }}
+
+  docker:
+    name: Container health and restart
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash deploy/docker-test.sh
+
+  planner-large:
+    name: Adaptive planner (100k x 128)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - run: mvn -B -q -DskipTests package
+      - run: >-
+          java -Xmx3g -cp target/vse.jar io.vse.bench.ReportBench
+          --configs 100000x128 --queries 300 --k 10 --seed 42 --suite planner
+          --selectivities 0.5,0.2,0.05 --out bench-large.json
+      - run: python3 bench/check-planner.py bench-large.json 100000x128
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: planner-large
+          path: bench-large.json
           if-no-files-found: error
 
   elasticsearch-compat:
@@ -98,9 +150,10 @@ jobs:
         run: |
           java -Xmx1g -jar target/vse.jar --data "$RUNNER_TEMP/vse-data" > "$RUNNER_TEMP/vse.log" 2>&1 &
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:9400/_health && break; sleep 1; done
-      - run: >-
+      - shell: bash
+        run: >-
           java -cp target/vse.jar io.vse.es.EsCompare --es http://localhost:9200
-          --vse http://127.0.0.1:9400 --n 10000 --dims 64 --queries 300 --json es-compare.json
+          --vse http://127.0.0.1:9400 --n 10000 --dims 64 --queries 300 --clients 1,4,8 --json es-compare.json
           | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

@@ -45,6 +45,25 @@ public final class HnswIndex implements VectorIndex {
   private final AtomicInteger maxOrd = new AtomicInteger();
   private final AtomicInteger count = new AtomicInteger();
 
+  // Sample the nearest neighbour already scored by construction. No extra distance calls or
+  // data-dependent metadata in snapshots. A single volatile read gives queries a coherent plan.
+  private enum Shape { UNKNOWN, TIGHT, DIFFUSE }
+  private volatile Shape shape = Shape.UNKNOWN;
+  private int samples;
+  private double excess;
+
+  private synchronized void sampleShape(int size, float nearest) {
+    // Approximate nearest cosine among size random unit vectors from the spherical cap tail.
+    // Measure how much of the remaining gap to 1 the observed neighbour closes.
+    double baseline = Math.sqrt(-Math.expm1(-2.0 * Math.log(size) / (dims - 1)));
+    double observed = (2.0 * nearest - 1.0 - baseline) / (1.0 - baseline);
+    samples = Math.min(128, samples + 1);
+    excess += (observed - excess) / samples;
+    if (samples >= 32) {
+      shape = excess < 0.04 ? Shape.DIFFUSE : excess > 0.55 ? Shape.TIGHT : Shape.UNKNOWN;
+    }
+  }
+
   private final Object entryLock = new Object();
   private volatile Entry entry;
 
@@ -196,6 +215,7 @@ public final class HnswIndex implements VectorIndex {
 
     // Phase 2: on each layer the node lives on, find candidates, select diverse neighbours and
     // create bidirectional links.
+    float nearest = Float.NaN;
     int[] entryPoints = {cur};
     int epCount = 1;
     for (int lc = Math.min(level, ep.level()); lc >= 0; lc--) {
@@ -203,6 +223,9 @@ public final class HnswIndex implements VectorIndex {
       NeighborQueue results = searchLayer(v, entryPoints, epCount, config.efConstruction(), lc,
           null, false, visited, new Stats(), Long.MAX_VALUE, buffer);
       List<ScoredDoc> candidates = results.drainDescending();
+      if (lc == 0 && !candidates.isEmpty()) {
+        nearest = candidates.get(0).score();
+      }
       int maxC = lc == 0 ? maxConn0 : maxConn;
       List<ScoredDoc> selected = selectDiverse(candidates, maxC, ord);
 
@@ -221,7 +244,11 @@ public final class HnswIndex implements VectorIndex {
       }
     }
 
-    count.incrementAndGet();
+    int size = count.incrementAndGet();
+    if (size >= 512 && (size & 15) == 0 && dims >= 32 && similarity == VectorSimilarity.COSINE
+        && config.exactCostRatio() == HnswConfig.DEFAULT.exactCostRatio() && Float.isFinite(nearest)) {
+      sampleShape(size, nearest);
+    }
     if (level > ep.level()) {
       synchronized (entryLock) {
         if (level > entry.level()) {
@@ -319,12 +346,23 @@ public final class HnswIndex implements VectorIndex {
     FilterStrategy strategy = FilterStrategy.FILTERED_TRAVERSAL;
     long visitBudget = Long.MAX_VALUE;
     int matching = n;
+    boolean expand = false;
+    boolean shortWalk = false;
     if (filter != null) {
       matching = filter.cardinality();
       if (matching == 0) {
         return TopDocs.empty("hnsw(filter matches nothing)");
       }
-      strategy = plan(params.filterStrategy(), matching, n, ef);
+      Shape observed = shape;
+      strategy = plan(params.filterStrategy(), matching, n, ef, observed);
+      // Only shorten a two-hop walk in the band that used to be scanned exactly.
+      // A weak kth hit below triggers that original scan (e.g. a filter outside the cluster).
+      if (observed == Shape.TIGHT && params.filterStrategy() == FilterStrategy.AUTO
+          && strategy == FilterStrategy.TWO_HOP && matching <= scanBudget(ef) && k <= ef / 2) {
+        ef = Math.max(2 * k, ef / 4);
+        shortWalk = true;
+      }
+      expand = observed == Shape.DIFFUSE && params.filterStrategy() == FilterStrategy.AUTO;
       if (strategy == FilterStrategy.EXACT) {
         return ExactSearch.search(q, k, maxOrd.get(), vectors::get, similarity, filter,
             "exact(filter=" + matching + ")");
@@ -357,7 +395,25 @@ public final class HnswIndex implements VectorIndex {
     }
 
     boolean twoHop = filter != null && strategy == FilterStrategy.TWO_HOP;
-    NeighborQueue results = searchLayer(q, new int[] {cur}, 1, ef, 0, filter, twoHop,
+    int[] seeds = {cur};
+    int seedCount = 1;
+    if (expand) {
+      // Above the scan budget, widen the beam and give disconnected filter regions a way in.
+      // Keep the best greedy entry, skip sparse ordinals, and deduplicate inside searchLayer.
+      if (ef < 1_000) {
+        ef = Math.min(matching, Math.min(1_000, 4 * ef));
+      }
+      seeds = new int[5];
+      seeds[0] = cur;
+      int end = maxOrd.get();
+      for (int i = 0; i < 4; i++) {
+        int ord = filter.nextSetBit((int) (i * (long) end / 4));
+        if (ord >= 0 && ord < end && nodes.get(ord) != null) {
+          seeds[seedCount++] = ord;
+        }
+      }
+    }
+    NeighborQueue results = searchLayer(q, seeds, seedCount, ef, 0, filter, twoHop,
         new IntHashSet(ef * 8), stats, visitBudget, buffer);
 
     String name = filter == null ? "hnsw" : "hnsw(" + strategy.name().toLowerCase() + ")";
@@ -366,31 +422,42 @@ public final class HnswIndex implements VectorIndex {
     // results, so under AUTO a short result set falls back to a scan, like an exhausted budget.
     boolean shortOfK = filter != null && params.filterStrategy() == FilterStrategy.AUTO
         && results.size() < Math.min(k, matching);
-    if (stats.budgetExceeded || shortOfK) {
+    while (results.size() > k) {
+      results.pop();
+    }
+    // Cosine scores are (1 + cosine) / 2. Require a raw cosine of at least 0.6.
+    boolean weakMatch = shortWalk && (results.isEmpty() || results.topScore() < 0.8f);
+    if (stats.budgetExceeded || shortOfK || weakMatch) {
       TopDocs exact = ExactSearch.search(q, k, maxOrd.get(), vectors::get, similarity, filter,
           name + "->exact");
       return new TopDocs(exact.hits(), exact.visited() + stats.visited, exact.strategy());
     }
-    while (results.size() > k) {
-      results.pop();
-    }
     return new TopDocs(results.drainDescending(), stats.visited, name);
   }
 
-  /** Chooses a filter execution strategy from selectivity (only when the caller asked for AUTO). */
-  /**
-   * The AUTO planner. Exact wins whenever scanning the matches is cheaper than a graph search,
-   * which depends on how many documents match, not on what fraction of the index they are: a
-   * 20% filter is 1,000 documents in a 5k index (scan them) but 20,000 in a 100k one (use the
-   * graph). Between graph strategies, selectivity decides: two-hop pays off once most nodes a
-   * plain traversal would score are filtered out.
-   */
+  /** AUTO estimates graph cost from the match count and observed cosine neighbourhoods. */
   public FilterStrategy plan(FilterStrategy requested, int matching, int total, int ef) {
+    return plan(requested, matching, total, ef, shape);
+  }
+
+  private double scanBudget(int ef) {
+    return config.exactCostRatio() * ef * (double) config.m();
+  }
+
+  private FilterStrategy plan(FilterStrategy requested, int matching, int total, int ef,
+                              Shape observed) {
     if (requested != FilterStrategy.AUTO) {
       return requested;
     }
     double selectivity = matching / (double) Math.max(1, total);
-    double exactBudget = config.exactCostRatio() * ef * (double) config.m();
+    double exactBudget = scanBudget(ef);
+    if (observed == Shape.TIGHT && selectivity < config.twoHopSelectivity()) {
+      // Short graph walks beat a medium scan for tightly packed neighbours.
+      exactBudget *= 0.5;
+    } else if (observed == Shape.DIFFUSE) {
+      // Traversal lacks a useful gradient. Bound the additional scan work, even at large ef.
+      exactBudget = Math.max(exactBudget, Math.min(65_536, 10 * exactBudget));
+    }
     if (matching <= ef || selectivity < config.exactSelectivity() || matching <= exactBudget) {
       return FilterStrategy.EXACT;
     }

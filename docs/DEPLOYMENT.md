@@ -35,7 +35,29 @@ Limits that apply to the demo:
 - Benchmarks: ≤ 5,000 × 64, ≤ 120 queries, ≤ 18 configurations, a 30 s budget.
 - Engine (`Limits.demo()`): 6 expensive operations and 600 requests per minute per visitor,
   `num_candidates` ≤ 1,000, 8 concurrent searches.
-- There is no global quota across instances. Watch Vercel usage before promoting the site widely.
+- Across instances, each environment admits 6,000 routed requests and 60 expensive operations
+  per 60-second window. A benchmark or graph build consumes one of each. Automatic graph rebuilds
+  also consume an expensive slot. Health checks, static assets and internal polling are exempt.
+
+### Configure the shared quota before deploying
+
+Connect an Upstash Redis database to the Vercel project or set these **server-only** environment
+variables for both Preview and Production. Use the same database for every instance of an
+environment. Keep the token out of the repository, client bundle and logs.
+
+- `UPSTASH_REDIS_REST_URL` holds the HTTPS REST endpoint.
+- `UPSTASH_REDIS_REST_TOKEN` holds the write token with permission to run EVAL, INCR, PTTL and PEXPIRE.
+
+The adapter uses one Redis key per bucket and environment. Each window starts on its first request.
+All previews share the preview budget. Production has its own keys. Keep Vercel system variables
+enabled so `VERCEL_ENV` identifies previews. No visitor data is sent to Redis. A full bucket returns
+429 with the remaining wait in `Retry-After`. Missing credentials, timeouts or bad responses return
+503 with a five-second retry hint. Static pages and health checks can still work during an outage.
+
+The build smoke test stubs Redis. CI runs the Lua operation against disposable Redis and races
+two workers for the last slot. The deployment check exercises real quota-backed reads and searches
+before promotion. If it fails, check both Vercel variables and Redis availability, then redeploy.
+The quota limits work admitted to Java. It cannot cap Vercel invocations or Redis requests.
 
 ### Build locally
 
@@ -150,6 +172,12 @@ This prints the key once, plus a JSON entry. Put the entry in a keys file,
 `{"keys": [<entry>, ...]}`, and store the key in your secret manager. The file holds only SHA-256
 digests, but treat it as sensitive and keep it out of git (`deploy/standalone/keys.json` is
 ignored). Create one key per client, with the narrowest role and index patterns.
+
+### Exercise the container
+
+Run `bash deploy/docker-test.sh` from the repository root with Docker, curl and jq. The CI job builds
+the image, starts a read-only instance on a loopback port, checks Docker health, UID 10001,
+liveness and readiness, then repeats after a restart. It removes the test container and its volume.
 
 ### Docker Compose
 
