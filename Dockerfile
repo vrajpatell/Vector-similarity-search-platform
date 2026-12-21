@@ -15,5 +15,6 @@ COPY --from=build /src/target/vse.jar /opt/vse/vse.jar
 ENV VSE_DATA=/data VSE_PORT=9400 VSE_HOST=0.0.0.0 JAVA_OPTS="-XX:MaxRAMPercentage=75"
 EXPOSE 9400
 VOLUME /data
-HEALTHCHECK --interval=10s --timeout=3s CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9400"]
+# Liveness: the process answers HTTP. Orchestrators should route traffic on /_health/ready.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=60s CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9400 && printf 'GET /_health/live HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /opt/vse/vse.jar"]

@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import handler from '../api/index.mjs';
 async function request(url,body,expected=200,method=body?'POST':'GET'){
   const req={url,method,body,headers:{'content-type':'application/json'}};
-  const res={setHeader(){},status(n){this.code=n;return this},json(x){return x}};
+  const res={setHeader(){},status(n){this.code=n;return this},json(x){return x},send(x){return x}};
   const data=await handler(req,res);
   assert.equal(res.code??200,expected,url+' '+JSON.stringify(data).slice(0,250));
   return data;
 }
 try {
+  for(const probe of ['/_health','/_health/live','/_health/ready']) await request(probe);
+  const metrics=await request('/_metrics');
+  assert.match(metrics,/^vse_build_info\{version="[^"]+"\} 1$/m);
+  assert.match(metrics,/^vse_index_docs\{index="demo-products"\} 1500$/m);
   const cat=await request('/_cat/indices');
   assert.equal(cat.length,3);
   const stats=await request('/_stats');

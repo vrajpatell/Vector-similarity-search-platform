@@ -66,7 +66,8 @@ async function call(path,body) {
     method: body===undefined ? 'GET':'POST', signal:AbortSignal.timeout(18000), headers,
     ...(body===undefined?{}:{body:JSON.stringify(body)})
   });
-  const data = await r.json();
+  const text = (r.headers.get('content-type') ?? '').startsWith('text/plain');
+  const data = text ? await r.text() : await r.json();
   if (!r.ok) {
     throw Object.assign(new Error(data.error?.reason || 'Engine error'),
       {status:r.status, retryAfter:r.headers.get('retry-after')});
@@ -133,6 +134,10 @@ async function handle(req,res) {
     const path = route ? '/'+route.replace(/^\//,'') : url.pathname;
     if (req.method==='GET' && read.test(path)) {
       const data = await call(path);
+      if (typeof data === 'string') {
+        res.setHeader('Content-Type','text/plain; version=0.0.4; charset=utf-8');
+        return res.status(200).send(data);
+      }
       if (path==='/_bench/_defaults') Object.assign(data.limits,caps);
       return res.json(data);
     }

@@ -1,0 +1,32 @@
+# systemd unit for a single-node install. Copy target/vse.jar to /opt/vse/vse.jar, create the
+# "vse" user, /var/lib/vse (data), /var/backups/vse and /etc/vse/keys.json (mode 0640, group vse).
+[Unit]
+Description=vse vector search engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vse
+Group=vse
+Environment=VSE_HOST=127.0.0.1
+Environment=VSE_PORT=9400
+Environment=VSE_DATA=/var/lib/vse
+Environment=VSE_BACKUP_DIR=/var/backups/vse
+Environment=VSE_API_KEYS_FILE=/etc/vse/keys.json
+Environment=VSE_LOG_FORMAT=json
+Environment=VSE_ACCESS_LOG=true
+Environment=VSE_SHUTDOWN_GRACE_S=20
+ExecStart=/usr/bin/java -Xms2g -Xmx2g -XX:+ExitOnOutOfMemoryError -jar /opt/vse/vse.jar
+# SIGTERM drains and flushes; allow time for both before SIGKILL.
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/vse /var/backups/vse
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

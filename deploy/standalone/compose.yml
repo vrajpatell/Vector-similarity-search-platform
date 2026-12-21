@@ -1,0 +1,42 @@
+# Single-node persistent deployment: API-key security, persistent data and backups, JSON logs,
+# graceful shutdown. Put a TLS-terminating reverse proxy in front; the port is published on the
+# host's loopback only. See docs/DEPLOYMENT.md.
+#
+#   java -cp target/vse.jar io.vse.server.security.ApiKeys ops admin '*'   # prints a key once
+#   # put the printed entry in deploy/standalone/keys.json as {"keys": [<entry>]} (never
+#   # committed; readable by uid 10001), store the key in your secret manager, then:
+#   docker compose -f deploy/standalone/compose.yml up -d --build
+services:
+  vse:
+    build: ../..
+    restart: unless-stopped
+    environment:
+      VSE_API_KEYS_FILE: /run/secrets/vse_api_keys
+      VSE_BACKUP_DIR: /backups
+      VSE_LOG_FORMAT: json
+      VSE_ACCESS_LOG: "true"
+      VSE_DISK_MIN_FREE_MB: "1024"
+      VSE_SHUTDOWN_GRACE_S: "20"
+      # Size the heap for vectors + graph + metadata (see docs/BENCHMARKS.md for per-index memory).
+      JAVA_OPTS: "-Xms2g -Xmx2g -XX:+ExitOnOutOfMemoryError"
+    secrets: [vse_api_keys]
+    ports: ["127.0.0.1:9400:9400"]
+    volumes:
+      - vse-data:/data
+      - vse-backups:/backups
+    # SIGTERM drains (readiness 503, in-flight requests finish) and flushes every index.
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9400 && printf 'GET /_health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
+
+secrets:
+  vse_api_keys:
+    file: ./keys.json
+
+volumes:
+  vse-data:
+  vse-backups:

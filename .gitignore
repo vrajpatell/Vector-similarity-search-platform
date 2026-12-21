@@ -12,3 +12,6 @@ data/
 /runtime/
 /public/
 /.vercel/
+
+# Standalone deployment secrets (generated locally, never committed)
+/deploy/standalone/keys.json
