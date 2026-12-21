@@ -71,6 +71,16 @@ import java.util.concurrent.Executors;
 public final class HttpApi implements AutoCloseable {
 
   private static final System.Logger LOG = System.getLogger(HttpApi.class.getName());
+
+  static {
+    // The JDK server leaves Nagle's algorithm on, so a response written in two segments waits
+    // for the client's delayed ACK: about 40 ms on every keep-alive request (measured: search p50
+    // 44 ms over HTTP against 0.08 ms in process). The property is read once, when the first
+    // server is created; an explicit -Dsun.net.httpserver.nodelay=false still wins.
+    if (System.getProperty("sun.net.httpserver.nodelay") == null) {
+      System.setProperty("sun.net.httpserver.nodelay", "true");
+    }
+  }
   public static final String VERSION = io.vse.Version.CURRENT;
 
   private final SearchEngine engine;

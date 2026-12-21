@@ -268,4 +268,34 @@ class HttpApiTest {
     assertEquals(id, call("GET", "/_bench", null).body().get("jobs").get(0).get("id").asText());
     assertEquals(404, call("GET", "/_bench/nope", null).status());
   }
+
+  /**
+   * Regression: with Nagle's algorithm on, each keep-alive request waited ~40 ms for a delayed
+   * ACK. A tiny search over loopback must take a few milliseconds, not tens.
+   */
+  @Test
+  void keepAliveSearchesAreNotDelayedByNagle() throws Exception {
+    call("PUT", "/lat", "{\"dims\": 32}");
+    StringBuilder vec = new StringBuilder("[");
+    for (int i = 0; i < 32; i++) {
+      vec.append(i == 0 ? "" : ",").append(Math.sin(i));
+    }
+    vec.append(']');
+    for (int i = 0; i < 50; i++) {
+      call("PUT", "/lat/_doc/" + i, "{\"vector\": " + vec + ", \"n\": " + i + "}");
+    }
+    String query = "{\"knn\": {\"query_vector\": " + vec + ", \"k\": 5}}";
+    for (int i = 0; i < 20; i++) {
+      call("POST", "/lat/_search", query); // warm up the JIT and the connection
+    }
+    long[] lat = new long[31];
+    for (int i = 0; i < lat.length; i++) {
+      long t0 = System.nanoTime();
+      assertEquals(200, call("POST", "/lat/_search", query).status());
+      lat[i] = System.nanoTime() - t0;
+    }
+    java.util.Arrays.sort(lat);
+    double medianMs = lat[lat.length / 2] / 1e6;
+    assertTrue(medianMs < 25, "median keep-alive search took " + medianMs + " ms");
+  }
 }
