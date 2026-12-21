@@ -286,7 +286,11 @@ public final class HttpApi implements AutoCloseable {
     }
     if (first.equals("_viz") && parts.length == 3 && parts[1].equals("hnsw") && method.equals("POST")) {
       security.authorize(who, Permission.BENCH, null);
-      rateLimit(expensiveRate, client, "expensive operations");
+      if (parts[2].equals("build")) {
+        // Building the graph is the expensive part; a search over at most explorerMaxPoints 2-d
+        // points is cheap and only counts against the general request budget.
+        rateLimit(expensiveRate, client, "expensive operations");
+      }
       return switch (parts[2]) {
         case "build" -> ok(explorer.build(body(ex)));
         case "search" -> ok(explorer.search(body(ex)));

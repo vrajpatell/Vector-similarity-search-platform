@@ -104,6 +104,16 @@ class LimitsTest {
   }
 
   @Test
+  void explorerSearchesDoNotSpendTheExpensiveBudget() throws Exception {
+    start(Limits.defaults().withRates(1, 100));
+    assertEquals(200, call("POST", "/_viz/hnsw/build", "{\"n\": 50}").status());
+    for (int i = 0; i < 5; i++) {
+      assertEquals(200, call("POST", "/_viz/hnsw/search", "{\"x\": 0.5, \"y\": 0.5}").status());
+    }
+    assertEquals(429, call("POST", "/_viz/hnsw/build", "{\"n\": 50}").status());
+  }
+
+  @Test
   void expensiveOperationsAndAllRequestsAreRateLimitedPerClient() throws Exception {
     start(Limits.defaults().withRates(2, 8));
     String viz = "{\"n\": 50}";
