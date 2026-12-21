@@ -71,7 +71,7 @@ import java.util.concurrent.Executors;
 public final class HttpApi implements AutoCloseable {
 
   private static final System.Logger LOG = System.getLogger(HttpApi.class.getName());
-  public static final String VERSION = "0.1.0";
+  public static final String VERSION = io.vse.Version.CURRENT;
 
   private final SearchEngine engine;
   /** snake_case for record properties (profile); map keys are written verbatim. */
