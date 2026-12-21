@@ -1,0 +1,30 @@
+{
+  "schema": "vse-bench-report/1",
+  "about": "Gate for io.vse.bench.ReportValidator. Recall floors sit below the lowest value measured for v0.2.0-dev (docs/results/bench-report-v0.2.0-dev-core.json) by a margin that absorbs HNSW's concurrent-build nondeterminism; exact paths must be exact. QPS floors are advisory only: shared CI runners vary by several times.",
+  "min_queries": 300,
+  "required_configs": ["5000x64", "20000x64", "100000x128"],
+  "required_series": ["Exact", "HNSW", "IVF int8"],
+  "required_selectivities": [0.5, 0.2, 0.05, 0.005],
+  "required_strategies": ["auto", "exact", "filtered_traversal", "two_hop"],
+  "recall": [
+    {"series": "Exact", "metric": "recall_at_1", "min": 1.0, "why": "brute force against exact ground truth"},
+    {"series": "Exact", "metric": "recall_at_10", "min": 1.0, "why": "brute force against exact ground truth"},
+    {"series": "Exact", "metric": "recall_at_100", "min": 1.0, "why": "brute force against exact ground truth"},
+    {"row_suite": "filter", "value": "exact", "metric": "recall_at_10", "min": 1.0, "why": "exact filtered scan"},
+    {"row_suite": "filter", "value": "exact", "metric": "recall_at_100", "min": 1.0, "why": "exact filtered scan"},
+    {"series": "HNSW", "knob": "ef", "value": "100", "metric": "recall_at_10", "min": 0.97, "why": "measured min 0.987 (20000x64)"},
+    {"series": "HNSW", "knob": "ef", "value": "200", "metric": "recall_at_10", "min": 0.98, "why": "measured min 0.997"},
+    {"series": "HNSW", "knob": "ef", "value": "200", "metric": "recall_at_100", "min": 0.95, "why": "measured min 0.977"},
+    {"series": "IVF int8", "value": "32", "metric": "recall_at_10", "min": 0.97, "why": "measured min 0.987 (20000x64)"},
+    {"row_suite": "filter", "value": "auto", "metric": "recall_at_10", "min": 0.97, "why": "measured min 0.995 (100000x128, 50%)"},
+    {"row_suite": "filter", "value": "filtered_traversal", "metric": "recall_at_10", "min": 0.97, "why": "measured min 0.993"},
+    {"row_suite": "filter", "value": "two_hop", "selectivity": 0.5, "metric": "recall_at_10", "min": 0.95, "why": "measured min 0.997; two-hop at 0.5% is a documented weak spot that AUTO never selects"},
+    {"row_suite": "filter", "value": "two_hop", "selectivity": 0.2, "metric": "recall_at_10", "min": 0.95, "why": "measured min 0.995"},
+    {"row_suite": "filter", "value": "two_hop", "selectivity": 0.05, "metric": "recall_at_10", "min": 0.95, "why": "measured min 0.981"}
+  ],
+  "qps_advisory": [
+    {"config": "20000x64", "series": "HNSW", "value": "100", "min_qps": 2000, "why": "about 10% of the measured 20.6k QPS on a 4-core container"},
+    {"config": "100000x128", "series": "HNSW", "value": "100", "min_qps": 1200, "why": "about 10% of the measured 12.9k QPS"},
+    {"config": "100000x128", "row_suite": "filter", "value": "auto", "min_qps": 300, "why": "lowest measured AUTO row is 3.4k QPS"}
+  ]
+}

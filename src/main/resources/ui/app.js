@@ -17,16 +17,29 @@ class ApiError extends Error {
   }
 }
 
-async function api(method, path, body) {
+/* The API key lives in sessionStorage only: never in the URL, never in localStorage. */
+const KEY_SLOT = "vse.apiKey";
+
+async function api(method, path, body, retried = false) {
   const init = { method, headers: {} };
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = typeof body === "string" ? body : JSON.stringify(body);
   }
+  const key = sessionStorage.getItem(KEY_SLOT);
+  if (key) init.headers["Authorization"] = `Bearer ${key}`;
   const res = await fetch(path, init);
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (res.status === 401 && !retried) {
+    if (key) sessionStorage.removeItem(KEY_SLOT);
+    const entered = window.prompt("This server requires an API key (sent as a Bearer token and kept for this tab only):");
+    if (entered && entered.trim()) {
+      sessionStorage.setItem(KEY_SLOT, entered.trim());
+      return api(method, path, body, true);
+    }
+  }
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
 }
@@ -121,14 +134,17 @@ async function pollHealth() {
 
 /* ------------------------------------------------------------------ overview */
 
-let indices = []; // [{index, type, dims, docs, hotBytes}]
+let indices = []; // [{index, type, dims, docs, hotBytes, metaBytes}]
+let nodeMemory = null; // /_stats "node.memory", absent on servers older than v0.2
 let serverLimits = null;
 
 async function loadIndices() {
   const [cat, stats] = await Promise.all([api("GET", "/_cat/indices"), api("GET", "/_stats")]);
+  nodeMemory = stats.node?.memory ?? null;
   indices = cat.map((c) => ({
     index: c.index, type: c.type, dims: c.dims, docs: c["docs.count"],
     hotBytes: stats.indices?.[c.index]?.vectors?.hot_bytes ?? 0,
+    metaBytes: stats.indices?.[c.index]?.metadata?.estimated_bytes ?? 0,
     description: stats.indices?.[c.index]?.vectors?.index ?? "",
   })).sort((a, b) => a.index.localeCompare(b.index));
   renderIndices();
@@ -139,26 +155,33 @@ async function loadIndices() {
 function renderIndices() {
   const body = $("#indices-table tbody");
   if (!indices.length) {
-    body.innerHTML = `<tr><td colspan="6" class="muted">No indices yet. Load the demo catalogue to create one.</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="muted">No indices yet. Load the demo catalogue to create one.</td></tr>`;
   } else {
     body.innerHTML = indices.map((i) =>
       `<tr><td>${esc(i.index)}</td><td title="${esc(i.description)}">${esc(i.type)}</td><td class="num">${fmtInt(i.dims)}</td>` +
       `<td class="num">${fmtInt(i.docs)}</td><td class="num">${fmtMb(i.hotBytes / 1048576)}</td>` +
+      `<td class="num">${fmtMb(i.metaBytes / 1048576)}</td>` +
       `<td class="num"><a href="#playground" data-search="${esc(i.index)}">Search</a></td></tr>`).join("");
   }
   const docs = indices.reduce((s, i) => s + i.docs, 0);
   const mb = indices.reduce((s, i) => s + i.hotBytes, 0) / 1048576;
+  const metaMb = indices.reduce((s, i) => s + i.metaBytes, 0) / 1048576;
+  const heap = nodeMemory ? `JVM heap ${fmtMb(nodeMemory.heap_used_bytes / 1048576)} of ${fmtMb(nodeMemory.heap_max_bytes / 1048576)} MB` : "active vector index data";
   $("#overview-stats").innerHTML =
     stat("Indices", fmtInt(indices.length), indices.map((i) => i.index).slice(0, 3).join(", ") || "none yet") +
-    stat("Documents", fmtCompact(docs), "across all indices") +
-    stat("Resident memory", `${fmtMb(mb)} MB`, "vectors + index structures") +
-    stat("CPU cores", serverLimits ? String(serverLimits.cores) : "–", "available to searches and benchmarks");
+    stat("Documents", fmtCompact(docs), serverLimits ? `across all indices · ${serverLimits.cores} CPU cores` : "across all indices") +
+    stat("Vector working set", `${fmtMb(mb)} MB`, `estimated · ${heap}`) +
+    stat("Metadata memory", `${fmtMb(metaMb)} MB`, "filter postings, estimated");
 }
 
 async function loadDemo(e) {
   e.preventDefault();
   const f = new FormData(e.target);
   const body = { n: +f.get("n"), dims: +f.get("dims"), type: f.get("type") };
+  if (indices.some((i) => i.index === "demo-products")) {
+    if (!window.confirm("Replace the existing demo-products index? It stays searchable until the new one is ready.")) return;
+    body.replace = true;
+  }
   const status = $("#demo-status");
   const btn = e.target.querySelector("button");
   btn.disabled = true;
@@ -684,7 +707,7 @@ function renderMemory(rows) {
   $("#chart-memory").style.height = `${Math.max(120, items.length * 40)}px`;
   Charts.hbars($("#chart-memory"), {
     items, format: (v) => `${fmtMb(v)} MB`, colorVar: "--series-1",
-    tip: (it) => [["resident", `${fmtMb(it.value)} MB`], ["index", it.row.index_description], ["build", `${it.row.build_seconds.toFixed(2)} s`]],
+    tip: (it) => [["working set (est.)", `${fmtMb(it.value)} MB`], ["index", it.row.index_description], ["build", `${it.row.build_seconds.toFixed(2)} s`]],
   });
 }
 

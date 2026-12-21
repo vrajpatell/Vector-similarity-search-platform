@@ -29,10 +29,16 @@ final class HnswExplorer {
 
   private final AtomicReference<State> state = new AtomicReference<>();
 
+  private volatile int maxPoints = MAX_POINTS;
+
+  void setMaxPoints(int max) {
+    this.maxPoints = Math.min(MAX_POINTS, max);
+  }
+
   Map<String, Object> build(JsonNode req) {
-    int n = req.path("n").asInt(1_500);
-    if (n < 10 || n > MAX_POINTS) {
-      throw new IllegalArgumentException("n must be in [10, " + MAX_POINTS + "]");
+    int n = req.path("n").asInt(Math.min(1_500, maxPoints));
+    if (n < 10 || n > maxPoints) {
+      throw new IllegalArgumentException("n must be in [10, " + maxPoints + "]");
     }
     int m = req.path("m").asInt(6);
     int efc = req.path("ef_construction").asInt(48);
@@ -63,7 +69,7 @@ final class HnswExplorer {
       points[i] = new float[] {(float) clamp(x), (float) clamp(y)};
       attr[i] = rnd.nextInt(10_000);
     }
-    HnswIndex index = new HnswIndex(2, VectorSimilarity.EUCLIDEAN, config);
+    HnswIndex index = new HnswIndex(2, VectorSimilarity.EUCLIDEAN, config, rnd::nextDouble);
     long t0 = System.nanoTime();
     for (int i = 0; i < n; i++) {
       index.add(i, points[i]);

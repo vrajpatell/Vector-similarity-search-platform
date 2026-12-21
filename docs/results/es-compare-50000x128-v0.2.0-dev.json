@@ -1,0 +1,47 @@
+{
+  "schema" : "vse-es-compare/1",
+  "versions" : {
+    "elasticsearch" : "8.17.0",
+    "vse" : "0.2.0-SNAPSHOT"
+  },
+  "parameters" : {
+    "k" : 10,
+    "seed" : 42,
+    "n" : 50000,
+    "dims" : 128,
+    "num_candidates" : 100,
+    "similarity" : "cosine",
+    "queries" : 300
+  },
+  "rows" : [ {
+    "engine" : "elasticsearch",
+    "path" : "HTTP",
+    "index" : "hnsw (m=16, efc=100, nc=100)",
+    "buildSeconds" : 14.22663217,
+    "recall" : 0.9986666666666667,
+    "p50Ms" : 3.201308,
+    "p95Ms" : 4.900169,
+    "p99Ms" : 7.607041,
+    "qps" : 288.9924484336975
+  }, {
+    "engine" : "vse",
+    "path" : "HTTP",
+    "index" : "hnsw (m=16, efc=100, nc=100)",
+    "buildSeconds" : 7.265574359,
+    "recall" : 0.9973333333333335,
+    "p50Ms" : 1.231069,
+    "p95Ms" : 1.657754,
+    "p99Ms" : 4.30541,
+    "qps" : 737.8238879012953
+  }, {
+    "engine" : "vse",
+    "path" : "in-process",
+    "index" : "hnsw (m=16, efc=100, ef=100)",
+    "buildSeconds" : 4.700013799,
+    "recall" : 0.9973333333333335,
+    "p50Ms" : 0.248509,
+    "p95Ms" : 0.338411,
+    "p99Ms" : 0.406742,
+    "qps" : 3824.889471212728
+  } ]
+}

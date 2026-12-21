@@ -6,7 +6,7 @@
 
   <groupId>io.vse</groupId>
   <artifactId>vector-search-engine</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.2.0-SNAPSHOT</version>
   <packaging>jar</packaging>
   <name>Vector Search Engine</name>
   <description>
@@ -38,6 +38,23 @@
   </dependencies>
 
   <build>
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+        <filtering>false</filtering>
+        <excludes>
+          <exclude>io/vse/version.properties</exclude>
+        </excludes>
+      </resource>
+      <resource>
+        <!-- Only this file is filtered: the version is stamped in once, from the POM. -->
+        <directory>src/main/resources</directory>
+        <filtering>true</filtering>
+        <includes>
+          <include>io/vse/version.properties</include>
+        </includes>
+      </resource>
+    </resources>
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

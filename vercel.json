@@ -1,0 +1,11 @@
+{
+  "buildCommand": "bash deploy/build.sh",
+  "outputDirectory": "public",
+  "installCommand": "echo No npm dependencies",
+  "functions": { "api/index.mjs": {"includeFiles": "runtime/**", "maxDuration": 60} },
+  "rewrites": [
+    {"source": "/_ui", "destination": "/index.html"},
+    {"source": "/_ui/:asset", "destination": "/:asset"},
+    {"source": "/:route*", "destination": "/api/index?path=:route*"}
+  ]
+}

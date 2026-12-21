@@ -7,8 +7,10 @@
 
 ## Evidence
 - [ ] Tests added/updated (`mvn verify` passes)
-- [ ] For search-quality or performance changes: before/after numbers from `io.vse.bench.Benchmark`
-      (recall@k, QPS, p99, scored/query) on the same machine and data set
+- [ ] For search-quality or performance changes: before/after numbers from `io.vse.bench.ReportBench`
+      or `io.vse.bench.Benchmark` (recall@k, QPS, p99, scored/query) on the same machine and data
+      set, with the command used
+- [ ] Latency comparisons with other engines use the same path (`EsCompare --vse`)
 - [ ] For storage format changes: compatibility/migration notes
 
 ## Risk & rollout

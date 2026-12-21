@@ -75,6 +75,18 @@ class HttpApiTest {
     assertTrue(bulk.body().get("errors").asBoolean());
     assertEquals(400, bulk.body().get("items").get(2).get("index").get("status").asInt());
 
+    // An action naming another index is refused whole, not written to the path's index.
+    Resp misrouted = call("POST", "/products/_bulk", """
+        {"index": {"_index": "products", "_id": "5"}}
+        {"vector": [0, 0, 1]}
+        {"index": {"_index": "other", "_id": "6"}}
+        {"vector": [0, 0, 1]}
+        """);
+    assertEquals(400, misrouted.status());
+    assertTrue(misrouted.body().at("/error/reason").asText().contains("_index [other]"));
+    assertEquals(404, call("GET", "/products/_doc/5", null).status());
+    assertEquals(404, call("GET", "/products/_doc/6", null).status());
+
     Resp knn = call("POST", "/products/_search", """
         {"knn": {"query_vector": [1, 0.05, 0], "k": 2, "num_candidates": 10}, "profile": true}
         """);
@@ -109,9 +121,44 @@ class HttpApiTest {
     JsonNode stats = call("GET", "/products/_stats", null).body();
     assertEquals(2, stats.at("/docs/count").asInt());
     assertEquals(0, stats.at("/docs/deleted").asInt());
+    assertTrue(stats.at("/metadata/estimated_bytes").asLong() > 0, stats.toString());
+    JsonNode node = call("GET", "/_stats", null).body().at("/node/memory");
+    assertTrue(node.at("/heap_used_bytes").asLong() > 0, node.toString());
+    assertTrue(node.at("/vectors_hot_bytes").asLong() > 0, node.toString());
+    assertEquals(stats.at("/metadata/estimated_bytes").asLong(),
+        node.at("/metadata_estimated_bytes").asLong());
 
     assertEquals(1, call("GET", "/_cat/indices", null).body().size());
     assertEquals(200, call("DELETE", "/products", null).status());
+  }
+
+  @Test
+  void backupApiCreatesVerifiesAndRestoresAsANewIndex() throws Exception {
+    assertEquals(400, call("PUT", "/_backup/b1", "{}").status(), "disabled without --backup-dir");
+    engine.setBackupDir(dir.resolve("backups"));
+    call("PUT", "/products", "{\"dims\": 2}");
+    for (int i = 0; i < 20; i++) {
+      call("PUT", "/products/_doc/" + i, "{\"vector\": [" + i + ", 1], \"n\": " + i + "}");
+    }
+    Resp created = call("PUT", "/_backup/b1", "{\"indices\": [\"products\"]}");
+    assertEquals(200, created.status(), String.valueOf(created.body()));
+    assertEquals(20, created.body().at("/indices/products/docs").asInt());
+    assertEquals(409, call("PUT", "/_backup/b1", "{}").status());
+    assertEquals("b1", call("GET", "/_backup", null).body().at("/backups/0/name").asText());
+    assertEquals(200, call("GET", "/_backup/b1", null).status());
+    assertEquals(404, call("GET", "/_backup/nope", null).status());
+    assertEquals(400, call("GET", "/_backup/..", null).status());
+    assertEquals(400, call("POST", "/_backup/b1/_restore", "{\"index\": \"products\"}").status(),
+        "restoring over the live index is refused");
+    Resp restored = call("POST", "/_backup/b1/_restore",
+        "{\"index\": \"products\", \"as\": \"products-copy\"}");
+    assertEquals(200, restored.status(), String.valueOf(restored.body()));
+    assertEquals(20, call("GET", "/products-copy/_count", null).body().get("count").asInt());
+
+    JsonNode health = call("GET", "/_health", null).body();
+    assertEquals("green", health.get("status").asText());
+    assertEquals(0, health.get("unavailable_indices").asInt());
+    assertTrue(call("GET", "/_stats", null).body().at("/node/disk/free_bytes").asLong() > 0);
   }
 
   @Test
@@ -232,5 +279,35 @@ class HttpApiTest {
     assertTrue(first.has("scored_per_query") && first.has("hot_mb") && first.has("p99_ms"));
     assertEquals(id, call("GET", "/_bench", null).body().get("jobs").get(0).get("id").asText());
     assertEquals(404, call("GET", "/_bench/nope", null).status());
+  }
+
+  /**
+   * Regression: with Nagle's algorithm on, each keep-alive request waited ~40 ms for a delayed
+   * ACK. A tiny search over loopback must take a few milliseconds, not tens.
+   */
+  @Test
+  void keepAliveSearchesAreNotDelayedByNagle() throws Exception {
+    call("PUT", "/lat", "{\"dims\": 32}");
+    StringBuilder vec = new StringBuilder("[");
+    for (int i = 0; i < 32; i++) {
+      vec.append(i == 0 ? "" : ",").append(Math.sin(i));
+    }
+    vec.append(']');
+    for (int i = 0; i < 50; i++) {
+      call("PUT", "/lat/_doc/" + i, "{\"vector\": " + vec + ", \"n\": " + i + "}");
+    }
+    String query = "{\"knn\": {\"query_vector\": " + vec + ", \"k\": 5}}";
+    for (int i = 0; i < 20; i++) {
+      call("POST", "/lat/_search", query); // warm up the JIT and the connection
+    }
+    long[] lat = new long[31];
+    for (int i = 0; i < lat.length; i++) {
+      long t0 = System.nanoTime();
+      assertEquals(200, call("POST", "/lat/_search", query).status());
+      lat[i] = System.nanoTime() - t0;
+    }
+    java.util.Arrays.sort(lat);
+    double medianMs = lat[lat.length / 2] / 1e6;
+    assertTrue(medianMs < 25, "median keep-alive search took " + medianMs + " ms");
   }
 }

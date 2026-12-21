@@ -121,6 +121,11 @@ public final class WriteAheadLog implements Closeable {
   }
 
   private long write(byte op, byte[] payload) {
+    if (payload.length + 1 > MAX_RECORD_BYTES) {
+      // Replay treats longer records as damage, so never write one.
+      throw new IllegalArgumentException("record of " + payload.length + " bytes exceeds the "
+          + MAX_RECORD_BYTES + "-byte write-ahead log limit");
+    }
     ByteBuffer buf = ByteBuffer.allocate(HEADER + 1 + payload.length);
     CRC32C crc = new CRC32C();
     crc.update(op);
@@ -226,7 +231,8 @@ public final class WriteAheadLog implements Closeable {
    */
   public static final String TRUNCATE_CORRUPTED_PROPERTY = "vse.wal.truncateCorrupted";
 
-  private static final int MAX_RECORD_BYTES = 256 << 20;
+  /** Largest record (op + payload) written or accepted on replay. */
+  public static final int MAX_RECORD_BYTES = 256 << 20;
   private static final int SCAN_WINDOW_BYTES = 64 << 20;
 
   /**
@@ -256,8 +262,8 @@ public final class WriteAheadLog implements Closeable {
         header.flip();
         int len = header.getInt();
         int expectedCrc = header.getInt();
-        if (len < 1 || pos + HEADER + len > size) {
-          break;
+        if (len < 1 || len > MAX_RECORD_BYTES || pos + HEADER + len > size) {
+          break; // a length no writer produces: damage, handled below
         }
         ByteBuffer body = ByteBuffer.allocate(len);
         readFully(ch, body, pos + HEADER);

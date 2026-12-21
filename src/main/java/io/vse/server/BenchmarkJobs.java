@@ -28,6 +28,7 @@ final class BenchmarkJobs implements AutoCloseable {
     final long createdAt = System.currentTimeMillis();
     final List<BenchmarkRunner.Row> rows = new CopyOnWriteArrayList<>();
     final AtomicBoolean cancel = new AtomicBoolean();
+    final AtomicBoolean timedOut = new AtomicBoolean();
     volatile String status = "queued";
     volatile String phase = "waiting";
     volatile double progress;
@@ -50,6 +51,22 @@ final class BenchmarkJobs implements AutoCloseable {
     return t;
   });
   private final LinkedHashMap<String, Job> jobs = new LinkedHashMap<>();
+  private final long timeoutMillis;
+  private final java.util.concurrent.ScheduledExecutorService watchdog =
+      Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "benchmark-watchdog");
+        t.setDaemon(true);
+        return t;
+      });
+
+  BenchmarkJobs() {
+    this(15 * 60_000L);
+  }
+
+  /** Jobs running longer than {@code timeoutMillis} are cancelled and marked timed out. */
+  BenchmarkJobs(long timeoutMillis) {
+    this.timeoutMillis = timeoutMillis;
+  }
 
   synchronized Job submit(BenchmarkSpec spec) {
     for (Job j : jobs.values()) {
@@ -70,6 +87,10 @@ final class BenchmarkJobs implements AutoCloseable {
   private void run(Job job) {
     job.status = "running";
     job.startedAt = System.currentTimeMillis();
+    var timer = watchdog.schedule(() -> {
+      job.timedOut.set(true);
+      job.cancel.set(true);
+    }, timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
     try {
       BenchmarkRunner.synthetic(job.spec, new BenchmarkRunner.Listener() {
         @Override
@@ -86,12 +107,20 @@ final class BenchmarkJobs implements AutoCloseable {
       job.status = "done";
       job.progress = 1.0;
     } catch (CancellationException e) {
-      job.status = "cancelled";
+      job.status = job.timedOut.get() ? "timed_out" : "cancelled";
+      if (job.timedOut.get()) {
+        job.error = "exceeded the " + timeoutMillis + " ms benchmark time limit";
+      }
+    } catch (OutOfMemoryError e) {
+      // The job's data is unreachable once we return, so the heap recovers; say why it stopped.
+      job.status = "failed";
+      job.error = "out of memory: lower n, dims or the number of configurations";
     } catch (Throwable e) {
       LOG.log(System.Logger.Level.WARNING, "benchmark " + job.id + " failed", e);
       job.status = "failed";
       job.error = String.valueOf(e);
     } finally {
+      timer.cancel(false);
       job.finishedAt = System.currentTimeMillis();
     }
   }
@@ -134,5 +163,6 @@ final class BenchmarkJobs implements AutoCloseable {
       jobs.values().forEach(j -> j.cancel.set(true));
     }
     executor.shutdownNow();
+    watchdog.shutdownNow();
   }
 }

@@ -30,10 +30,11 @@ jobs:
           name: surefire-reports-${{ matrix.java }}
           path: target/surefire-reports
 
-  benchmark-smoke:
-    name: Benchmark smoke test (recall regression guard)
+  benchmark-report:
+    name: Benchmark report (recall gate; QPS advisory)
     runs-on: ubuntu-latest
     needs: test
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -42,13 +43,38 @@ jobs:
           java-version: "21"
           cache: maven
       - run: mvn -B -q -DskipTests package
-      - run: java -cp target/vse.jar io.vse.bench.Benchmark --n 20000 --dims 64 --queries 200 --suite ann --out bench.md
-      - run: cat bench.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Core report (5k x 64, 20k x 64, 100k x 128; 300 queries, k=10, 4 threads)
+        run: >-
+          java -Xmx3g -cp target/vse.jar io.vse.bench.ReportBench
+          --configs 5000x64,20000x64,100000x128 --queries 300 --k 10 --threads 4
+          --selectivities 0.5,0.2,0.05,0.005 --seed 42 --suite core --out bench-report.json
+      - name: Planner validation (20k x 64, clustered and isotropic)
+        run: >-
+          java -Xmx3g -cp target/vse.jar io.vse.bench.ReportBench
+          --configs 20000x64 --queries 300 --k 10 --seed 42 --suite planner
+          --out bench-planner.json
+      - name: Gate (fails on missing configs, invalid metrics or recall below thresholds)
+        run: |
+          java -cp target/vse.jar io.vse.bench.ReportValidator bench-report.json bench/thresholds.json
+          java -cp target/vse.jar io.vse.bench.ReportValidator bench-planner.json bench/thresholds-planner.json
+      - name: Summary
+        if: always()
+        run: |
+          for f in bench-report.json bench-planner.json; do
+            [ -f "$f" ] && java -cp target/vse.jar io.vse.bench.ReportTables "$f" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-reports
+          path: bench-*.json
+          if-no-files-found: error
 
   elasticsearch-compat:
-    name: Compare against Elasticsearch
+    name: Compare against Elasticsearch (same HTTP path)
     runs-on: ubuntu-latest
     needs: test
+    timeout-minutes: 30
     services:
       elasticsearch:
         image: elasticsearch:8.17.0
@@ -68,4 +94,16 @@ jobs:
           java-version: "21"
           cache: maven
       - run: mvn -B -q -DskipTests package
-      - run: java -cp target/vse.jar io.vse.es.EsCompare --es http://localhost:9200 --n 10000 --dims 64 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Start vse
+        run: |
+          java -Xmx1g -jar target/vse.jar --data "$RUNNER_TEMP/vse-data" > "$RUNNER_TEMP/vse.log" 2>&1 &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:9400/_health && break; sleep 1; done
+      - run: >-
+          java -cp target/vse.jar io.vse.es.EsCompare --es http://localhost:9200
+          --vse http://127.0.0.1:9400 --n 10000 --dims 64 --queries 300 --json es-compare.json
+          | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: es-compare
+          path: es-compare.json

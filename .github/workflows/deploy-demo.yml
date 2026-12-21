@@ -1,0 +1,76 @@
+name: Deploy demo (Vercel)
+
+# Manual only: nothing deploys on push. Production deployments are staged without the public
+# domain, verified at their own URL, and only then promoted. See docs/DEPLOYMENT.md for
+# rollback. Requires the repository secrets VERCEL_TOKEN, VERCEL_ORG_ID and VERCEL_PROJECT_ID;
+# protect the "demo-production" environment with required reviewers.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: preview or production
+        type: choice
+        options: [preview, production]
+        default: preview
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-demo-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  VERCEL_CLI_VERSION: "69.6.1"
+  VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+  VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.target == 'production' && 'demo-production' || 'demo-preview' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: corretto
+          java-version: "21"
+          cache: maven
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Expected version
+        id: version
+        run: echo "version=$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)" >> "$GITHUB_OUTPUT"
+      - run: npm install --global "vercel@${VERCEL_CLI_VERSION}"
+      - name: Pull project settings
+        run: vercel pull --yes --environment="${{ inputs.target }}" --token="$VERCEL_TOKEN"
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      - name: Build (runs deploy/build.sh, the Maven tests and the adapter smoke test)
+        run: vercel build ${{ inputs.target == 'production' && '--prod' || '' }} --token="$VERCEL_TOKEN"
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      - name: Deploy (production is staged without its domain)
+        id: deploy
+        run: |
+          url=$(vercel deploy --prebuilt ${{ inputs.target == 'production' && '--prod --skip-domain' || '' }} --token="$VERCEL_TOKEN")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Deployed $url" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      - name: Verify the deployment at its own URL
+        run: node deploy/verify.mjs "${{ steps.deploy.outputs.url }}" "${{ steps.version.outputs.version }}"
+        env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+      - name: Promote to the production domain
+        if: inputs.target == 'production'
+        run: vercel promote "${{ steps.deploy.outputs.url }}" --yes --token="$VERCEL_TOKEN"
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      - name: Verify the production domain
+        if: inputs.target == 'production' && vars.DEMO_PRODUCTION_URL != ''
+        run: node deploy/verify.mjs "${{ vars.DEMO_PRODUCTION_URL }}" "${{ steps.version.outputs.version }}"
+        env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
