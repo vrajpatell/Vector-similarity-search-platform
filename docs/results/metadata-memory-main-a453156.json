@@ -1,0 +1,168 @@
+{
+  "benchmark" : "metadata_memory",
+  "label" : "main-a453156",
+  "java" : "21.0.13.1",
+  "child_max_heap" : "-Xmx10g",
+  "gc" : "serial",
+  "results" : [ {
+    "kind" : "keyword",
+    "docs" : 1000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 263320,
+    "measured_heap_bytes" : 24982712,
+    "metadata_heap_bytes" : 24719392,
+    "bytes_per_distinct_value" : 24719,
+    "build_millis" : 3,
+    "filter_latency_p50" : {
+      "term_unique_micros" : 1,
+      "terms_8_micros" : 3,
+      "exists_micros" : 5
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "numeric",
+    "docs" : 1000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 263504,
+    "measured_heap_bytes" : 25030712,
+    "metadata_heap_bytes" : 24767208,
+    "bytes_per_distinct_value" : 24767,
+    "build_millis" : 3,
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 7,
+      "range_20pct_micros" : 7,
+      "range_5pct_micros" : 6,
+      "range_0_5pct_micros" : 6,
+      "exists_micros" : 5
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "keyword",
+    "docs" : 10000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 2114264,
+    "measured_heap_bytes" : 251546984,
+    "metadata_heap_bytes" : 249432720,
+    "bytes_per_distinct_value" : 24943,
+    "build_millis" : 164,
+    "filter_latency_p50" : {
+      "term_unique_micros" : 3,
+      "terms_8_micros" : 16,
+      "exists_micros" : 69
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "numeric",
+    "docs" : 10000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 2114312,
+    "measured_heap_bytes" : 252031632,
+    "metadata_heap_bytes" : 249917320,
+    "bytes_per_distinct_value" : 24991,
+    "build_millis" : 162,
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 76,
+      "range_20pct_micros" : 154,
+      "range_5pct_micros" : 144,
+      "range_0_5pct_micros" : 69,
+      "exists_micros" : 42
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "keyword",
+    "docs" : 100000,
+    "distinct_values" : 100000,
+    "baseline_heap_bytes" : 21106816,
+    "measured_heap_bytes" : 2526475184,
+    "metadata_heap_bytes" : 2505368368,
+    "bytes_per_distinct_value" : 25053,
+    "build_millis" : 3674,
+    "filter_latency_p50" : {
+      "term_unique_micros" : 11,
+      "terms_8_micros" : 63,
+      "exists_micros" : 830
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "numeric",
+    "docs" : 100000,
+    "distinct_values" : 100000,
+    "baseline_heap_bytes" : 21109760,
+    "measured_heap_bytes" : 2531280168,
+    "metadata_heap_bytes" : 2510170408,
+    "bytes_per_distinct_value" : 25101,
+    "build_millis" : 3566,
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 931,
+      "range_20pct_micros" : 1599,
+      "range_5pct_micros" : 1592,
+      "range_0_5pct_micros" : 902,
+      "exists_micros" : 705
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "keyword",
+    "docs" : 100000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 21107688,
+    "measured_heap_bytes" : 54052568,
+    "metadata_heap_bytes" : 32944880,
+    "bytes_per_distinct_value" : 32944,
+    "build_millis" : 76,
+    "filter_latency_p50" : {
+      "term_unique_micros" : 29,
+      "terms_8_micros" : 82,
+      "exists_micros" : 670
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "numeric",
+    "docs" : 100000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 21104072,
+    "measured_heap_bytes" : 54096184,
+    "metadata_heap_bytes" : 32992112,
+    "bytes_per_distinct_value" : 32992,
+    "build_millis" : 86,
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 922,
+      "range_20pct_micros" : 854,
+      "range_5pct_micros" : 839,
+      "range_0_5pct_micros" : 668,
+      "exists_micros" : 512
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "keyword",
+    "docs" : 100000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 21108192,
+    "measured_heap_bytes" : 354198184,
+    "metadata_heap_bytes" : 333089992,
+    "bytes_per_distinct_value" : 33308,
+    "build_millis" : 386,
+    "filter_latency_p50" : {
+      "term_unique_micros" : 12,
+      "terms_8_micros" : 81,
+      "exists_micros" : 824
+    },
+    "label" : "main-a453156"
+  }, {
+    "kind" : "numeric",
+    "docs" : 100000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 21110600,
+    "measured_heap_bytes" : 354685664,
+    "metadata_heap_bytes" : 333575064,
+    "bytes_per_distinct_value" : 33357,
+    "build_millis" : 410,
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 1080,
+      "range_20pct_micros" : 1010,
+      "range_5pct_micros" : 988,
+      "range_0_5pct_micros" : 984,
+      "exists_micros" : 819
+    },
+    "label" : "main-a453156"
+  } ]
+}

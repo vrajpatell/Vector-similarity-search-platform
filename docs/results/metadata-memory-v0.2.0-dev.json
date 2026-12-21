@@ -1,0 +1,348 @@
+{
+  "benchmark" : "metadata_memory",
+  "label" : "v0.2.0-dev",
+  "java" : "21.0.13.1",
+  "child_max_heap" : "-Xmx6g",
+  "gc" : "serial",
+  "results" : [ {
+    "kind" : "keyword",
+    "docs" : 1000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 248800,
+    "measured_heap_bytes" : 323912,
+    "metadata_heap_bytes" : 75112,
+    "bytes_per_distinct_value" : 75,
+    "build_millis" : 0,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 1000,
+        "single" : 1000,
+        "sparse" : 0,
+        "dense" : 0,
+        "posting_bytes" : 40000,
+        "dictionary_bytes" : 95264
+      },
+      "numeric" : {
+        "fields" : 0,
+        "values" : 0,
+        "bytes" : 0
+      },
+      "presence_bytes" : 5016,
+      "estimated_bytes" : 140280
+    },
+    "filter_latency_p50" : {
+      "term_unique_micros" : 0,
+      "terms_8_micros" : 1,
+      "exists_micros" : 4
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "numeric",
+    "docs" : 1000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 254256,
+    "measured_heap_bytes" : 471840,
+    "metadata_heap_bytes" : 217584,
+    "bytes_per_distinct_value" : 217,
+    "build_millis" : 1,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 1000,
+        "single" : 1000,
+        "sparse" : 0,
+        "dense" : 0,
+        "posting_bytes" : 40000,
+        "dictionary_bytes" : 88064
+      },
+      "numeric" : {
+        "fields" : 1,
+        "values" : 1000,
+        "bytes" : 92000
+      },
+      "presence_bytes" : 5016,
+      "estimated_bytes" : 225080
+    },
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 11,
+      "range_20pct_micros" : 5,
+      "range_5pct_micros" : 2,
+      "range_0_5pct_micros" : 1,
+      "exists_micros" : 4
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "keyword",
+    "docs" : 10000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 2106384,
+    "measured_heap_bytes" : 2883520,
+    "metadata_heap_bytes" : 777136,
+    "bytes_per_distinct_value" : 77,
+    "build_millis" : 3,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 10000,
+        "single" : 10000,
+        "sparse" : 0,
+        "dense" : 0,
+        "posting_bytes" : 400000,
+        "dictionary_bytes" : 959264
+      },
+      "numeric" : {
+        "fields" : 0,
+        "values" : 0,
+        "bytes" : 0
+      },
+      "presence_bytes" : 8316,
+      "estimated_bytes" : 1367580
+    },
+    "filter_latency_p50" : {
+      "term_unique_micros" : 1,
+      "terms_8_micros" : 3,
+      "exists_micros" : 1
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "numeric",
+    "docs" : 10000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 2115184,
+    "measured_heap_bytes" : 4362728,
+    "metadata_heap_bytes" : 2247544,
+    "bytes_per_distinct_value" : 224,
+    "build_millis" : 13,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 10000,
+        "single" : 10000,
+        "sparse" : 0,
+        "dense" : 0,
+        "posting_bytes" : 400000,
+        "dictionary_bytes" : 880064
+      },
+      "numeric" : {
+        "values" : 10000,
+        "bytes" : 920000,
+        "fields" : 1
+      },
+      "presence_bytes" : 8316,
+      "estimated_bytes" : 2208380
+    },
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 79,
+      "range_20pct_micros" : 32,
+      "range_5pct_micros" : 8,
+      "range_0_5pct_micros" : 2,
+      "exists_micros" : 1
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "keyword",
+    "docs" : 100000,
+    "distinct_values" : 100000,
+    "baseline_heap_bytes" : 21093680,
+    "measured_heap_bytes" : 28535336,
+    "metadata_heap_bytes" : 7441656,
+    "bytes_per_distinct_value" : 74,
+    "build_millis" : 49,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 100000,
+        "single" : 100000,
+        "sparse" : 0,
+        "dense" : 0,
+        "posting_bytes" : 4000000,
+        "dictionary_bytes" : 9599264
+      },
+      "numeric" : {
+        "values" : 0,
+        "bytes" : 0,
+        "fields" : 0
+      },
+      "presence_bytes" : 16528,
+      "estimated_bytes" : 13615792
+    },
+    "filter_latency_p50" : {
+      "term_unique_micros" : 3,
+      "terms_8_micros" : 6,
+      "exists_micros" : 7
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "numeric",
+    "docs" : 100000,
+    "distinct_values" : 100000,
+    "baseline_heap_bytes" : 21125264,
+    "measured_heap_bytes" : 43331728,
+    "metadata_heap_bytes" : 22206464,
+    "bytes_per_distinct_value" : 222,
+    "build_millis" : 181,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 100000,
+        "single" : 100000,
+        "sparse" : 0,
+        "dense" : 0,
+        "posting_bytes" : 4000000,
+        "dictionary_bytes" : 8800064
+      },
+      "numeric" : {
+        "fields" : 1,
+        "values" : 100000,
+        "bytes" : 9200000
+      },
+      "presence_bytes" : 16528,
+      "estimated_bytes" : 22016592
+    },
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 943,
+      "range_20pct_micros" : 375,
+      "range_5pct_micros" : 92,
+      "range_0_5pct_micros" : 16,
+      "exists_micros" : 7
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "keyword",
+    "docs" : 100000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 21091888,
+    "measured_heap_bytes" : 21614088,
+    "metadata_heap_bytes" : 522200,
+    "bytes_per_distinct_value" : 522,
+    "build_millis" : 34,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 1000,
+        "single" : 0,
+        "sparse" : 1000,
+        "dense" : 0,
+        "posting_bytes" : 484000,
+        "dictionary_bytes" : 95264
+      },
+      "numeric" : {
+        "bytes" : 0,
+        "values" : 0,
+        "fields" : 0
+      },
+      "presence_bytes" : 16528,
+      "estimated_bytes" : 595792
+    },
+    "filter_latency_p50" : {
+      "term_unique_micros" : 4,
+      "terms_8_micros" : 8,
+      "exists_micros" : 7
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "numeric",
+    "docs" : 100000,
+    "distinct_values" : 1000,
+    "baseline_heap_bytes" : 21124200,
+    "measured_heap_bytes" : 22215768,
+    "metadata_heap_bytes" : 1091568,
+    "bytes_per_distinct_value" : 1091,
+    "build_millis" : 107,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 1000,
+        "single" : 0,
+        "sparse" : 1000,
+        "dense" : 0,
+        "posting_bytes" : 484000,
+        "dictionary_bytes" : 88064
+      },
+      "numeric" : {
+        "fields" : 1,
+        "values" : 1000,
+        "bytes" : 536000
+      },
+      "presence_bytes" : 16528,
+      "estimated_bytes" : 1124592
+    },
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 83,
+      "range_20pct_micros" : 35,
+      "range_5pct_micros" : 11,
+      "range_0_5pct_micros" : 5,
+      "exists_micros" : 7
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "keyword",
+    "docs" : 100000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 21092936,
+    "measured_heap_bytes" : 22591512,
+    "metadata_heap_bytes" : 1498576,
+    "bytes_per_distinct_value" : 149,
+    "build_millis" : 36,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 10000,
+        "single" : 0,
+        "sparse" : 10000,
+        "dense" : 0,
+        "posting_bytes" : 1080000,
+        "dictionary_bytes" : 959264
+      },
+      "numeric" : {
+        "fields" : 0,
+        "values" : 0,
+        "bytes" : 0
+      },
+      "presence_bytes" : 16528,
+      "estimated_bytes" : 2055792
+    },
+    "filter_latency_p50" : {
+      "term_unique_micros" : 4,
+      "terms_8_micros" : 7,
+      "exists_micros" : 7
+    },
+    "label" : "v0.2.0-dev"
+  }, {
+    "kind" : "numeric",
+    "docs" : 100000,
+    "distinct_values" : 10000,
+    "baseline_heap_bytes" : 21125296,
+    "measured_heap_bytes" : 24801536,
+    "metadata_heap_bytes" : 3676240,
+    "bytes_per_distinct_value" : 367,
+    "build_millis" : 130,
+    "engine_metadata_stats" : {
+      "keyword" : {
+        "fields" : 1,
+        "values" : 10000,
+        "single" : 0,
+        "sparse" : 10000,
+        "dense" : 0,
+        "posting_bytes" : 1080000,
+        "dictionary_bytes" : 880064
+      },
+      "numeric" : {
+        "fields" : 1,
+        "bytes" : 1600000,
+        "values" : 10000
+      },
+      "presence_bytes" : 16528,
+      "estimated_bytes" : 3576592
+    },
+    "filter_latency_p50" : {
+      "range_50pct_micros" : 174,
+      "range_20pct_micros" : 49,
+      "range_5pct_micros" : 15,
+      "range_0_5pct_micros" : 7,
+      "exists_micros" : 7
+    },
+    "label" : "v0.2.0-dev"
+  } ]
+}
