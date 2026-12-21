@@ -78,10 +78,18 @@ public final class ReportValidator {
     }
     int minQueries = thresholds.path("min_queries").asInt(1);
     for (JsonNode want : thresholds.path("required_configs")) {
-      String name = want.asText();
-      JsonNode cfg = find(configs, name, "core");
+      // "5000x64" means the core suite; {"name": ..., "suite": "planner"} names another suite.
+      String name = want.isObject() ? want.path("name").asText() : want.asText();
+      String suite = want.isObject() ? want.path("suite").asText("core") : "core";
+      JsonNode cfg = find(configs, name, suite);
       if (cfg == null) {
-        errors.add("missing core config " + name);
+        errors.add("missing " + suite + " config " + name);
+        continue;
+      }
+      if (!suite.equals("core")) {
+        if (cfg.path("queries").asInt() < minQueries) {
+          errors.add(name + ": " + cfg.path("queries").asInt() + " queries, need " + minQueries);
+        }
         continue;
       }
       if (cfg.path("queries").asInt() < minQueries) {

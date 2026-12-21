@@ -50,8 +50,8 @@ public final class ReportTables {
   }
 
   private static void core(StringBuilder b, JsonNode cfg) {
-    b.append(String.format(Locale.ROOT, "#### %s (%s, spread %s, %d threads)%n%n",
-        cfg.path("name").asText(), cfg.at("/data/shape").asText(), cfg.at("/data/spread").asText(),
+    b.append(String.format(Locale.ROOT, "#### %s (%sspread %s, %d threads)%n%n",
+        cfg.path("name").asText(), shape(cfg), cfg.at("/data/spread").asText(),
         cfg.path("threads").asInt()));
     b.append("| series | knob | R@1 | R@10 | R@100 | QPS | p50 ms | p95 ms | p99 ms | scored/q"
         + " | build s | heap MB | working set MB | GC % |\n");
@@ -87,12 +87,11 @@ public final class ReportTables {
    * strategy and the {@code exact_cost_ratio = 0} planner.
    */
   private static void planner(StringBuilder b, JsonNode cfg) {
-    b.append(String.format(Locale.ROOT, "#### Planner: %s, %s (spread %s)%n%n",
-        cfg.path("name").asText(), cfg.at("/data/shape").asText(),
-        cfg.at("/data/spread").asText()));
+    b.append(String.format(Locale.ROOT, "#### Planner: %s (%sspread %s)%n%n",
+        cfg.path("name").asText(), shape(cfg), cfg.at("/data/spread").asText()));
     b.append("| threads | filter | selectivity | AUTO picks | AUTO QPS | AUTO R@10 | best forced |"
-        + " best QPS | AUTO / best | ratio=0 picks | ratio=0 QPS | ratio=0 R@10 |\n");
-    b.append("|---:|---|---:|---|---:|---:|---|---:|---:|---|---:|---:|\n");
+        + " best QPS | best R@10 | AUTO / best | ratio=0 picks | ratio=0 QPS | ratio=0 R@10 |\n");
+    b.append("|---:|---|---:|---|---:|---:|---|---:|---:|---:|---|---:|---:|\n");
     Map<String, List<JsonNode>> groups = new LinkedHashMap<>();
     for (JsonNode r : cfg.path("rows")) {
       groups.computeIfAbsent(r.path("threads").asText() + "|" + r.path("filter").asText() + "|"
@@ -117,15 +116,25 @@ public final class ReportTables {
         continue;
       }
       b.append(String.format(Locale.ROOT,
-          "| %d | %s | %s | %s | %.0f | %.3f | %s | %.0f | %.2f | %s | %.0f | %.3f |%n",
+          "| %d | %s | %s | %s | %.0f | %.3f | %s | %.0f | %.3f | %.2f%s | %s | %.0f | %.3f |%n",
           auto.path("threads").asInt(), auto.path("filter").asText(), pct(auto), used(auto),
           auto.path("qps").asDouble(), auto.path("recall_at_10").asDouble(),
           best.path("value").asText(), best.path("qps").asDouble(),
-          auto.path("qps").asDouble() / best.path("qps").asDouble(), used(legacy),
+          best.path("recall_at_10").asDouble(),
+          auto.path("qps").asDouble() / best.path("qps").asDouble(),
+          auto.path("recall_at_10").asDouble() < best.path("recall_at_10").asDouble() - 0.02
+              ? " (lower recall)" : "", used(legacy),
           legacy.path("qps").asDouble(), legacy.path("recall_at_10").asDouble()));
     }
     b.append("\nBest forced = the fastest of exact, filtered_traversal and two_hop with R@10 >= 0.9."
-        + " AUTO / best near 1.0 means the planner picked the right strategy.\n\n");
+        + " AUTO / best near 1.0 means the planner picked the right strategy; \"lower recall\""
+        + " marks rows where AUTO is more than 0.02 below it.\n\n");
+  }
+
+  /** "clustered, " or "" for reports written before the field existed. */
+  private static String shape(JsonNode cfg) {
+    String s = cfg.at("/data/shape").asText("");
+    return s.isEmpty() ? "" : s.replace('_', '-') + ", ";
   }
 
   private static String metrics(JsonNode r, boolean withCost) {

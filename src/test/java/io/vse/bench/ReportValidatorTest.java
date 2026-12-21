@@ -160,6 +160,16 @@ class ReportValidatorTest {
   }
 
   @Test
+  void committedPlannerReportPassesPlannerThresholds() throws Exception {
+    Path committed = Path.of("docs/results/bench-report-v0.2.0-dev-planner.json");
+    ReportValidator.Result r = ReportValidator.validate(OM.readTree(committed.toFile()),
+        OM.readTree(Path.of("bench/thresholds-planner.json").toFile()));
+    assertTrue(r.ok(), () -> r.errors().toString());
+    // 2 sizes x 2 data shapes x 2 thread counts x 2 filter kinds x 4 selectivities x 5 rows
+    assertEquals(320, r.rowsChecked());
+  }
+
+  @Test
   void committedReportPassesCommittedThresholds() throws Exception {
     Path committed = Path.of("docs/results/bench-report-v0.2.0-dev-core.json");
     Path thresholds = Path.of("bench/thresholds.json");

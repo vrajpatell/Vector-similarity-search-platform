@@ -1,0 +1,12 @@
+{
+  "schema": "vse-bench-report/1",
+  "about": "Gate for the planner validation report (ReportBench --suite planner). Rows answered by an exact scan must be exact everywhere. AUTO's recall is gated on the 20000x64 configuration CI runs; floors sit below the lowest measured value in docs/results/bench-report-v0.2.0-dev-planner.json. AUTO's recall on near-isotropic 100k data at 20-50% selectivity (0.49-0.83) is a known limitation documented in docs/BENCHMARKS.md, not gated. QPS is never gated.",
+  "min_queries": 300,
+  "required_configs": [{"name": "20000x64", "suite": "planner"}],
+  "recall": [
+    {"suite": "planner", "value": "exact", "metric": "recall_at_10", "min": 1.0, "why": "exact filtered scan"},
+    {"suite": "planner", "value": "exact", "metric": "recall_at_100", "min": 1.0, "why": "exact filtered scan"},
+    {"suite": "planner", "config": "20000x64", "series": "HNSW", "value": "auto", "metric": "recall_at_10", "min": 0.93, "why": "measured min 0.965 (near-isotropic, 50%)"},
+    {"suite": "planner", "config": "20000x64", "series": "HNSW exact_cost_ratio=0", "value": "auto", "metric": "recall_at_10", "min": 0.93, "why": "measured min 0.967; the 0.1 planner must keep working"}
+  ]
+}
