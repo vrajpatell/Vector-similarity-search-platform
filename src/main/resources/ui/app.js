@@ -128,8 +128,8 @@ async function loadIndices() {
   const [cat, stats] = await Promise.all([api("GET", "/_cat/indices"), api("GET", "/_stats")]);
   indices = cat.map((c) => ({
     index: c.index, type: c.type, dims: c.dims, docs: c["docs.count"],
-    hotBytes: stats.indices?.[c.index]?.hot_bytes ?? 0,
-    description: stats.indices?.[c.index]?.description ?? "",
+    hotBytes: stats.indices?.[c.index]?.vectors?.hot_bytes ?? 0,
+    description: stats.indices?.[c.index]?.vectors?.index ?? "",
   })).sort((a, b) => a.index.localeCompare(b.index));
   renderIndices();
   fillIndexSelect();
@@ -150,8 +150,8 @@ function renderIndices() {
   const mb = indices.reduce((s, i) => s + i.hotBytes, 0) / 1048576;
   $("#overview-stats").innerHTML =
     stat("Indices", fmtInt(indices.length), indices.map((i) => i.index).slice(0, 3).join(", ") || "none yet") +
-    stat("Documents", fmtCompact(docs), "across all indices") +
-    stat("Resident memory", `${fmtMb(mb)} MB`, "vectors + index structures") +
+    stat("Index entries", fmtInt(docs), "across all indices") +
+    stat("Est. working set", `${fmtMb(mb)} MB`, "active vector index data") +
     stat("CPU cores", serverLimits ? String(serverLimits.cores) : "–", "available to searches and benchmarks");
 }
 

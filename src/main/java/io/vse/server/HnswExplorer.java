@@ -63,7 +63,7 @@ final class HnswExplorer {
       points[i] = new float[] {(float) clamp(x), (float) clamp(y)};
       attr[i] = rnd.nextInt(10_000);
     }
-    HnswIndex index = new HnswIndex(2, VectorSimilarity.EUCLIDEAN, config);
+    HnswIndex index = new HnswIndex(2, VectorSimilarity.EUCLIDEAN, config, rnd::nextDouble);
     long t0 = System.nanoTime();
     for (int i = 0; i < n; i++) {
       index.add(i, points[i]);
