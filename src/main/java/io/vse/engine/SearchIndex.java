@@ -69,7 +69,7 @@ public final class SearchIndex implements Closeable {
   static final String SNAPSHOT_FILE = "snapshot.bin";
   static final String WAL_FILE = "translog.wal";
 
-  private final String name;
+  private volatile String name; // changes only when an in-memory staging index is promoted
   private final IndexSettings settings;
   private final Path dir;
   private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
@@ -670,6 +670,18 @@ public final class SearchIndex implements Closeable {
     } finally {
       lock.writeLock().unlock();
     }
+  }
+
+  /** Renames an in-memory index (staging promotion); persistent indices are reopened instead. */
+  void rename(String newName) {
+    if (dir != null) {
+      throw new IllegalStateException("persistent indices are renamed by moving their directory");
+    }
+    this.name = newName;
+  }
+
+  Path directory() {
+    return dir;
   }
 
   public Map<String, Object> stats() {

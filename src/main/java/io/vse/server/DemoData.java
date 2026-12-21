@@ -46,23 +46,56 @@ final class DemoData {
 
   private DemoData() {}
 
-  static Map<String, Object> load(SearchEngine engine, String name, int n, int dims, String type)
-      throws IOException {
+  /**
+   * Loads the catalogue into {@code name}. Every parameter is validated before anything is
+   * touched. The data is built in a staging index and swapped in only when complete, so a
+   * failed or interrupted load never leaves a half-built index under {@code name}. An existing
+   * index is replaced only when {@code replace} is set, and stays searchable until the swap.
+   */
+  static Map<String, Object> load(SearchEngine engine, String name, int n, int dims, String type,
+      boolean replace) throws IOException {
+    SearchEngine.validateName(name);
+    if (SearchEngine.isStaging(name)) {
+      throw new IllegalArgumentException("[" + name + "] is reserved for staging indices");
+    }
     if (n < 10 || n > 100_000) {
       throw new IllegalArgumentException("n must be in [10, 100000]");
     }
     if (dims < 8 || dims > 1_024) {
       throw new IllegalArgumentException("dims must be in [8, 1024]");
     }
-    if (engine.exists(name)) {
-      engine.delete(name);
+    IndexSettings.IndexType indexType;
+    try {
+      indexType = IndexSettings.IndexType.valueOf(type.toUpperCase(java.util.Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("type must be flat, hnsw or ivf, got [" + type + "]");
     }
-    IndexSettings.IndexType indexType = IndexSettings.IndexType.valueOf(type.toUpperCase());
-    SearchIndex index = engine.create(name, new IndexSettings(dims, VectorSimilarity.COSINE,
+    if (engine.exists(name) && !replace) {
+      throw new IllegalStateException("index [" + name + "] already exists; send \"replace\": "
+          + "true to rebuild it (it stays searchable until the new one is complete)");
+    }
+    SearchIndex index = engine.createStaging(name, new IndexSettings(dims, VectorSimilarity.COSINE,
         indexType, null, io.vse.index.ivf.IvfConfig.of(Math.max(8, (int) Math.sqrt(n)), 8,
         io.vse.index.ivf.IvfConfig.Quantization.INT8, Math.max(1, dims / 8)),
         io.vse.storage.Durability.ASYNC));
+    try {
+      Map<String, Object> out = fill(index, name, n, dims, indexType);
+      engine.promote(index.name(), name, replace);
+      return out;
+    } catch (IOException | RuntimeException e) {
+      try {
+        if (engine.exists(index.name())) {
+          engine.delete(index.name());
+        }
+      } catch (IOException | RuntimeException suppressed) {
+        e.addSuppressed(suppressed);
+      }
+      throw e;
+    }
+  }
 
+  private static Map<String, Object> fill(SearchIndex index, String name, int n, int dims,
+      IndexSettings.IndexType indexType) {
     SplittableRandom rnd = new SplittableRandom(2024);
     float[][] catCentres = new float[CATEGORIES.length][];
     float[][][] typeCentres = new float[CATEGORIES.length][][];

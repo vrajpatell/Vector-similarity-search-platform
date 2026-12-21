@@ -38,6 +38,17 @@ public final class SearchEngine implements Closeable {
         for (Path d : dirs.filter(Files::isDirectory).toList()) {
           String name = d.getFileName().toString();
           indices.put(name, SearchIndex.open(name, SearchIndex.readSettings(d), d));
+          if (isStaging(name)) {
+            LOG.log(System.Logger.Level.WARNING, "index [" + name + "] is a staging index left "
+                + "by an interrupted load; it was kept. Delete it once you have checked it.");
+          }
+        }
+      }
+      Path replaced = dataDir.resolve("replaced");
+      if (Files.isDirectory(replaced)) {
+        try (var left = Files.list(replaced)) {
+          left.forEach(d -> LOG.log(System.Logger.Level.WARNING, "kept [" + d + "]: an index "
+              + "moved aside by an interrupted replacement. Restore or delete it manually."));
         }
       }
     }
@@ -53,11 +64,103 @@ public final class SearchEngine implements Closeable {
     return new SearchEngine(null, Long.MAX_VALUE);
   }
 
-  public SearchIndex create(String name, IndexSettings settings) throws IOException {
-    if (!VALID_NAME.matcher(name).matches() || name.startsWith("_")) {
+  public static void validateName(String name) {
+    if (name == null || !VALID_NAME.matcher(name).matches() || name.startsWith("_")) {
       throw new IllegalArgumentException("invalid index name [" + name
           + "]: must be lowercase alphanumerics, '-', '_' or '.', not starting with '_'");
     }
+  }
+
+  /** Whether {@code name} is a staging index created by {@link #createStaging}. */
+  public static boolean isStaging(String name) {
+    return name.contains(STAGING_MARK);
+  }
+
+  private static final String STAGING_MARK = ".staging-";
+
+  /**
+   * Creates an empty index under a unique staging name. Fill it, then either
+   * {@link #promote} it to its target name or {@link #delete} it. Staging indices survive a
+   * crash like any other index (their data is never discarded automatically); the startup log
+   * lists any that are left over.
+   */
+  public SearchIndex createStaging(String target, IndexSettings settings) throws IOException {
+    validateName(target);
+    String suffix = Long.toHexString(java.util.concurrent.ThreadLocalRandom.current().nextLong()
+        & 0xffffffffL);
+    return create(target + STAGING_MARK + suffix, settings);
+  }
+
+  /**
+   * Makes the staging index {@code staging} available as {@code target}. If {@code target}
+   * exists it is replaced only when {@code replace} is set; until the swap completes, readers
+   * keep using the old index. For persistent engines the old directory is moved aside first and
+   * moved back if the swap fails, so a failure never leaves the target without data.
+   */
+  public SearchIndex promote(String staging, String target, boolean replace) throws IOException {
+    validateName(target);
+    synchronized (indices) {
+      SearchIndex next = indices.get(staging);
+      if (next == null || !isStaging(staging)) {
+        throw new IndexNotFoundException(staging);
+      }
+      SearchIndex previous = indices.get(target);
+      if (previous != null && !replace) {
+        throw new IndexAlreadyExistsException(target);
+      }
+      if (dataDir == null) {
+        next.rename(target);
+        indices.put(target, next);
+        indices.remove(staging);
+        if (previous != null) {
+          previous.close();
+        }
+        return next;
+      }
+      Path root = dataDir.resolve("indices");
+      Path targetDir = root.resolve(target);
+      Path stagingDir = next.directory();
+      Path aside = dataDir.resolve("replaced").resolve(target + "-" + System.currentTimeMillis());
+      next.flush();
+      next.close();
+      if (previous != null) {
+        previous.flush();
+        previous.close();
+        Files.createDirectories(aside.getParent());
+        Files.move(targetDir, aside, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+      }
+      try {
+        Files.move(stagingDir, targetDir, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+      } catch (IOException e) {
+        if (previous != null) {
+          Files.move(aside, targetDir, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+          indices.put(target, SearchIndex.open(target, SearchIndex.readSettings(targetDir),
+              targetDir));
+        }
+        indices.put(staging, SearchIndex.open(staging, SearchIndex.readSettings(stagingDir),
+            stagingDir));
+        throw e;
+      }
+      SearchIndex opened = SearchIndex.open(target, SearchIndex.readSettings(targetDir), targetDir);
+      indices.put(target, opened);
+      indices.remove(staging);
+      if (previous != null) {
+        deleteTree(aside);
+      }
+      return opened;
+    }
+  }
+
+  private static void deleteTree(Path p) throws IOException {
+    try (var paths = Files.walk(p)) {
+      for (Path x : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(x);
+      }
+    }
+  }
+
+  public SearchIndex create(String name, IndexSettings settings) throws IOException {
+    validateName(name);
     synchronized (indices) {
       if (indices.containsKey(name)) {
         throw new IndexAlreadyExistsException(name);
