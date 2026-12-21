@@ -5,7 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.vse.core.VectorSimilarity;
 import io.vse.engine.Document;
+import io.vse.engine.IndexSettings;
+import io.vse.engine.SearchIndex;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
@@ -73,20 +76,90 @@ class StorageTest {
     assertEquals(9, WriteAheadLog.replay(p, e -> { }));
     long afterTruncation = Files.size(p);
     assertTrue(afterTruncation < fullSize - 5);
-    // flip a byte inside record 5's payload -> replay stops at record 5
-    long[] offsets = new long[10];
-    long pos = 0;
-    int idx = 0;
-    try (RandomAccessFile f = new RandomAccessFile(p.toFile(), "rw")) {
+    // a checksum failure on the LAST record is indistinguishable from a torn write: truncate it
+    long[] offsets = recordOffsets(p);
+    flipByte(p, offsets[8] + 12);
+    assertEquals(8, WriteAheadLog.replay(p, e -> { }));
+    assertEquals(offsets[8], Files.size(p));
+  }
+
+  @Test
+  void walRefusesToDropAcknowledgedRecordsAfterMidLogCorruption() throws IOException {
+    Path p = dir.resolve("wal");
+    try (WriteAheadLog wal = new WriteAheadLog(p, Durability.ASYNC, 1000)) {
+      for (int i = 0; i < 10; i++) {
+        wal.append(WriteAheadLog.OP_INDEX, DocumentCodec.encode(doc(i)));
+      }
+    }
+    long size = Files.size(p);
+    long[] offsets = recordOffsets(p);
+    flipByte(p, offsets[5] + 12); // records 6..9 behind it are intact
+
+    List<String> seen = new ArrayList<>();
+    WriteAheadLog.CorruptedLogException e = assertThrows(WriteAheadLog.CorruptedLogException.class,
+        () -> WriteAheadLog.replay(p, x -> seen.add(DocumentCodec.decode(x.payload()).id())));
+    assertTrue(e.getMessage().contains("byte " + offsets[5]), e.getMessage());
+    assertEquals(size, Files.size(p), "the log must be left untouched for the operator");
+
+    // an operator can explicitly accept the loss
+    System.setProperty(WriteAheadLog.TRUNCATE_CORRUPTED_PROPERTY, "true");
+    try {
+      assertEquals(5, WriteAheadLog.replay(p, x -> { }));
+      assertEquals(offsets[5], Files.size(p));
+    } finally {
+      System.clearProperty(WriteAheadLog.TRUNCATE_CORRUPTED_PROPERTY);
+    }
+  }
+
+  @Test
+  void corruptedLogStopsTheIndexFromOpening() throws IOException {
+    Path idxDir = dir.resolve("idx");
+    IndexSettings settings = new IndexSettings(3, VectorSimilarity.EUCLIDEAN,
+        IndexSettings.IndexType.FLAT, null, null, Durability.REQUEST);
+    try (SearchIndex idx = SearchIndex.open("i", settings, idxDir)) {
+      for (int i = 0; i < 5; i++) {
+        idx.index(new Document("d" + i, new float[] {i, 1, 1}, null, Map.of()));
+      }
+    }
+    Path wal = idxDir.resolve("translog.wal");
+    flipByte(wal, recordOffsets(wal)[1] + 12);
+    assertThrows(WriteAheadLog.CorruptedLogException.class,
+        () -> SearchIndex.open("i", settings, idxDir));
+  }
+
+  @Test
+  void sequenceNumbersFollowLogOrderAndSurviveTruncation() throws IOException {
+    Path p = dir.resolve("wal");
+    try (WriteAheadLog wal = new WriteAheadLog(p, Durability.ASYNC, 1000, 7)) {
+      assertEquals(7, wal.append(WriteAheadLog.OP_DELETE, new byte[] {'a'}));
+      assertEquals(8, wal.appendAll(List.of(
+          new WriteAheadLog.Entry(WriteAheadLog.OP_DELETE, new byte[] {'b'}),
+          new WriteAheadLog.Entry(WriteAheadLog.OP_DELETE, new byte[] {'c'}))));
+      wal.truncate();
+      assertEquals(10, wal.append(WriteAheadLog.OP_DELETE, new byte[] {'d'}));
+    }
+  }
+
+  private static long[] recordOffsets(Path p) throws IOException {
+    List<Long> offsets = new ArrayList<>();
+    try (RandomAccessFile f = new RandomAccessFile(p.toFile(), "r")) {
+      long pos = 0;
       while (pos < f.length()) {
-        offsets[idx++] = pos;
+        offsets.add(pos);
         f.seek(pos);
         pos += 8 + f.readInt();
       }
-      f.seek(offsets[5] + 12);
-      f.write(f.read() ^ 0xFF);
     }
-    assertEquals(5, WriteAheadLog.replay(p, e -> { }));
+    return offsets.stream().mapToLong(Long::longValue).toArray();
+  }
+
+  private static void flipByte(Path p, long position) throws IOException {
+    try (RandomAccessFile f = new RandomAccessFile(p.toFile(), "rw")) {
+      f.seek(position);
+      int b = f.read();
+      f.seek(position);
+      f.write(b ^ 0xFF);
+    }
   }
 
   @Test

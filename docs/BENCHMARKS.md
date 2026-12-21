@@ -12,7 +12,8 @@
 > each configuration for at least 400 ms. That removes a penalty on the first configuration
 > measured against each freshly built index, so QPS for fast configurations comes out somewhat
 > higher and steadier. Recall and `scored` are unaffected, with one exception: filtered `auto`
-> rows now fall back to exact whenever traversal returns fewer than k results. To reproduce on your
+> rows now fall back to exact whenever traversal returns fewer than k results, and v0.2's
+> cost-based planner changes which strategy `auto` runs (see the planner section below). To reproduce on your
 > own hardware, run the CLI below or the **Standard** preset in the benchmark lab (`/_ui/#bench`).
 
 ## Unfiltered ANN: recall vs. throughput
@@ -60,6 +61,36 @@
 | hnsw | selectivity=0.5% exact | 10.9 | 1.000 | 92732 | 0.03 | 0.08 | 483 | 71.5 |
 | hnsw | selectivity=0.5% filtered_traversal | 10.9 | 0.999 | 116 | 34.07 | 46.59 | 84587 | 71.5 |
 | hnsw | selectivity=0.5% two_hop | 10.9 | 0.430 | 6144 | 0.71 | 1.39 | 217 | 71.5 |
+
+## Filtered search: the cost-based planner (v0.2)
+
+`auto` used to choose exact scan only below 1% selectivity. It now also scans whenever the filter
+matches at most `4 × ef × m` documents (6,400 here), because a graph visit costs about 3–4× a
+scanned vector. Measured with the current harness, 300 queries, k = 10, 4 threads; every other
+parameter as in the tables above. `auto` should match the fastest strategy at each selectivity.
+
+**5,000 × 64**
+
+| index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+
+
+**20,000 × 64**
+
+| index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+
+
+**100,000 × 128**
+
+| index | params | build s | recall@10 | QPS | p50 ms | p99 ms | scored | hot MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+
+
+With the old rule, `auto` ran two-hop in the 5k/20%, 20k/20%, 20k/5% and 100k/5% cases above:
+11.4K instead of 92–104K QPS, 5.2K instead of 13–14K, 6.2K instead of 97–101K, and 3.5K at 0.984
+recall instead of 5.0–5.6K at 1.000. At 100k/20% (about 20,000 matches) the graph is still
+cheaper, and `auto` keeps using it.
 
 ## Stress case: near-isotropic data (spread 2.5)
 

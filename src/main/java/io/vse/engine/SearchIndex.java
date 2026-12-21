@@ -50,6 +50,16 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * Like Lucene, documents are never modified in place: an update indexes a new ordinal and
  * tombstones the old one. Tombstoned ordinals are filtered out at query time and physically
  * removed by {@link #forceMerge()}, which rebuilds the structures from live documents.
+ *
+ * <h2>Ordering concurrent writes</h2>
+ * Every write gets a sequence number when it is appended to the write-ahead log, inside the log's
+ * lock, so sequence order is log order. Each id remembers the sequence number of the write that
+ * last changed it, and a write only takes effect if its number is larger. Two concurrent writes
+ * to one id therefore leave the in-memory state exactly as replaying the log would, whichever
+ * thread finishes first (the same idea as Elasticsearch's per-document {@code _seq_no}). Deletes
+ * leave a small tombstone entry so that an older write that arrives late cannot resurrect the
+ * document; tombstones are dropped when a flush or force merge rebuilds state under the write
+ * lock, when no write can be in flight.
  */
 public final class SearchIndex implements Closeable {
 
@@ -66,18 +76,43 @@ public final class SearchIndex implements Closeable {
   private volatile State state;
   private final WriteAheadLog wal;
   private volatile boolean closed;
+  private long recoveredSeq;
+
+  /** Sequence numbers for in-memory indices; persistent ones take them from the WAL. */
+  private final java.util.concurrent.atomic.AtomicLong memorySeq = new java.util.concurrent.atomic.AtomicLong();
+  /** Writes recovered from a snapshot are older than anything in the log. */
+  private static final long SNAPSHOT_SEQ = -1;
+
+  /**
+   * Test hook, run after a write is in the log and before it is applied in memory: the window in
+   * which concurrent writes to one id can reorder. Tests use it to make that race deterministic.
+   */
+  static volatile Runnable afterLogHook;
 
   private final LongAdder indexOps = new LongAdder();
   private final LongAdder deleteOps = new LongAdder();
   private final LongAdder searchOps = new LongAdder();
   private final LongAdder searchMicros = new LongAdder();
 
+  /**
+   * What an id currently maps to: a live ordinal, or ({@code ord == DELETED}) a tombstone. In both
+   * cases {@code seq} is the sequence number of the write that produced it.
+   */
+  private record Slot(int ord, long seq) {
+    static final int DELETED = -1;
+
+    boolean live() {
+      return ord != DELETED;
+    }
+  }
+
   /** Everything that is rebuilt by a force merge. */
   private static final class State {
     final VectorIndex vectors;
     final Bm25Index text = new Bm25Index();
     final PagedArray<Document> docs = new PagedArray<>();
-    final ConcurrentHashMap<String, Integer> ids = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, Slot> ids = new ConcurrentHashMap<>();
+    final AtomicInteger liveCount = new AtomicInteger();
     final ConcurrentBitSet deleted = new ConcurrentBitSet();
     final AtomicInteger deletedCount = new AtomicInteger();
     final AtomicInteger nextOrd = new AtomicInteger();
@@ -88,7 +123,16 @@ public final class SearchIndex implements Closeable {
       this.vectors = settings.newVectorIndex();
     }
 
-    void apply(Document d) {
+    /**
+     * Indexes {@code d} as the write with sequence number {@code seq}. If the id has already
+     * been changed by a later write, the document is still added (its ordinal is allocated
+     * before the comparison) but tombstoned at once, so it never becomes the id's live version.
+     */
+    void apply(Document d, long seq) {
+      Slot current = ids.get(d.id());
+      if (current != null && current.seq() > seq) {
+        return; // fast path: a newer write already won
+      }
       int ord = nextOrd.getAndIncrement();
       docs.set(ord, d);
       for (Map.Entry<String, Object> f : d.fields().entrySet()) {
@@ -104,31 +148,54 @@ public final class SearchIndex implements Closeable {
         vectors.add(ord, d.vector());
       }
       ids.compute(d.id(), (id, previous) -> {
-        if (previous != null) {
-          tombstone(previous);
+        if (previous != null && previous.seq() > seq) {
+          tombstone(ord); // lost the race to a newer write: never visible as this id
+          return previous;
         }
-        return ord;
+        if (previous != null && previous.live()) {
+          tombstone(previous.ord());
+        } else {
+          liveCount.incrementAndGet();
+        }
+        return new Slot(ord, seq);
       });
     }
 
-    boolean delete(String id) {
-      Integer ord = ids.remove(id);
-      if (ord == null) {
-        return false;
-      }
-      tombstone(ord);
-      return true;
+    /** Deletes {@code id} as the write with sequence number {@code seq}. */
+    boolean delete(String id, long seq) {
+      boolean[] removedLive = new boolean[1];
+      ids.compute(id, (k, previous) -> {
+        if (previous != null && previous.seq() > seq) {
+          return previous; // a newer write already decided this id's fate
+        }
+        if (previous != null && previous.live()) {
+          tombstone(previous.ord());
+          liveCount.decrementAndGet();
+          removedLive[0] = true;
+        }
+        return new Slot(Slot.DELETED, seq);
+      });
+      return removedLive[0];
+    }
+
+    Integer liveOrd(String id) {
+      Slot slot = ids.get(id);
+      return slot == null || !slot.live() ? null : slot.ord();
     }
 
     void tombstone(int ord) {
       if (deleted.set(ord)) {
         deletedCount.incrementAndGet();
+        Document d = docs.get(ord);
+        if (d != null) {
+          text.remove(ord, d.text()); // keep BM25 statistics over live documents only
+        }
       }
     }
 
     List<Document> liveDocs() {
       int max = nextOrd.get();
-      List<Document> live = new ArrayList<>(ids.size());
+      List<Document> live = new ArrayList<>(liveCount.get());
       for (int ord = 0; ord < max; ord++) {
         Document d = docs.get(ord);
         if (d != null && !deleted.get(ord)) {
@@ -152,7 +219,8 @@ public final class SearchIndex implements Closeable {
             settings.toJson(JSON));
       }
       recover();
-      this.wal = new WriteAheadLog(dir.resolve(WAL_FILE), settings.durability(), 1_000);
+      this.wal = new WriteAheadLog(dir.resolve(WAL_FILE), settings.durability(), 1_000,
+          recoveredSeq);
     } else {
       this.wal = null;
     }
@@ -180,14 +248,17 @@ public final class SearchIndex implements Closeable {
     long t0 = System.nanoTime();
     List<Document> snapshot = SnapshotStore.read(dir.resolve(SNAPSHOT_FILE));
     State s = state;
-    snapshot.parallelStream().forEach(s::apply); // ids are unique within a snapshot
+    snapshot.parallelStream().forEach(d -> s.apply(d, SNAPSHOT_SEQ)); // ids are unique here
+    long[] seq = {0};
     long replayed = WriteAheadLog.replay(dir.resolve(WAL_FILE), e -> {
       switch (e.op()) {
-        case WriteAheadLog.OP_INDEX -> s.apply(DocumentCodec.decode(e.payload()));
-        case WriteAheadLog.OP_DELETE -> s.delete(new String(e.payload(), StandardCharsets.UTF_8));
+        case WriteAheadLog.OP_INDEX -> s.apply(DocumentCodec.decode(e.payload()), seq[0]++);
+        case WriteAheadLog.OP_DELETE ->
+            s.delete(new String(e.payload(), StandardCharsets.UTF_8), seq[0]++);
         default -> throw new IllegalStateException("unknown wal op " + e.op());
       }
     });
+    recoveredSeq = seq[0];
     LOG.log(System.Logger.Level.INFO, "recovered index [{0}]: {1} docs from snapshot, {2} wal ops "
         + "replayed in {3} ms", name, snapshot.size(), replayed, (System.nanoTime() - t0) / 1_000_000);
   }
@@ -209,10 +280,10 @@ public final class SearchIndex implements Closeable {
     lock.readLock().lock();
     try {
       ensureOpen();
-      if (wal != null) {
-        wal.append(WriteAheadLog.OP_INDEX, DocumentCodec.encode(doc));
-      }
-      state.apply(doc);
+      long seq = wal != null ? wal.append(WriteAheadLog.OP_INDEX, DocumentCodec.encode(doc))
+          : memorySeq.getAndIncrement();
+      runAfterLogHook();
+      state.apply(doc, seq);
       indexOps.increment();
     } finally {
       lock.readLock().unlock();
@@ -223,11 +294,11 @@ public final class SearchIndex implements Closeable {
     lock.readLock().lock();
     try {
       ensureOpen();
-      if (wal != null) {
-        wal.append(WriteAheadLog.OP_DELETE, id.getBytes(StandardCharsets.UTF_8));
-      }
+      long seq = wal != null ? wal.append(WriteAheadLog.OP_DELETE, id.getBytes(StandardCharsets.UTF_8))
+          : memorySeq.getAndIncrement();
+      runAfterLogHook();
       deleteOps.increment();
-      return state.delete(id);
+      return state.delete(id, seq);
     } finally {
       lock.readLock().unlock();
     }
@@ -235,8 +306,9 @@ public final class SearchIndex implements Closeable {
 
   /**
    * Applies a batch: one WAL write + one fsync for the whole batch, then documents are applied
-   * in parallel (the vector index supports concurrent inserts). Batches that touch the same id
-   * more than once are applied sequentially to preserve per-id ordering.
+   * in parallel (the vector index supports concurrent inserts). Each operation carries its own
+   * sequence number, so a batch that touches one id several times still ends with the last
+   * operation's result, as replay would.
    *
    * @return per-op error message, or null for success, in request order
    */
@@ -256,6 +328,7 @@ public final class SearchIndex implements Closeable {
     lock.readLock().lock();
     try {
       ensureOpen();
+      long firstSeq;
       if (wal != null) {
         List<WriteAheadLog.Entry> entries = new ArrayList<>(valid.size());
         for (int i : valid) {
@@ -266,20 +339,22 @@ public final class SearchIndex implements Closeable {
                 del.id().getBytes(StandardCharsets.UTF_8));
           });
         }
-        wal.appendAll(entries);
+        firstSeq = wal.appendAll(entries);
+      } else {
+        firstSeq = memorySeq.getAndAdd(valid.size());
       }
-      Set<String> seen = new HashSet<>();
-      boolean distinct = valid.stream().allMatch(i -> seen.add(ops.get(i).id()));
       State s = state;
-      (distinct ? valid.parallelStream() : valid.stream()).forEach(i -> {
+      java.util.stream.IntStream.range(0, valid.size()).parallel().forEach(j -> {
+        int i = valid.get(j);
+        long seq = firstSeq + j;
         try {
           switch (ops.get(i)) {
             case BulkOp.Index ix -> {
-              s.apply(ix.doc());
+              s.apply(ix.doc(), seq);
               indexOps.increment();
             }
             case BulkOp.Delete del -> {
-              s.delete(del.id());
+              s.delete(del.id(), seq);
               deleteOps.increment();
             }
           }
@@ -291,6 +366,13 @@ public final class SearchIndex implements Closeable {
       lock.readLock().unlock();
     }
     return java.util.Arrays.asList(errors);
+  }
+
+  private static void runAfterLogHook() {
+    Runnable hook = afterLogHook;
+    if (hook != null) {
+      hook.run();
+    }
   }
 
   private void validate(Document doc) {
@@ -314,7 +396,7 @@ public final class SearchIndex implements Closeable {
     lock.readLock().lock();
     try {
       State s = state;
-      Integer ord = s.ids.get(id);
+      Integer ord = s.liveOrd(id);
       return ord == null ? null : s.docs.get(ord);
     } finally {
       lock.readLock().unlock();
@@ -356,8 +438,9 @@ public final class SearchIndex implements Closeable {
         }
         knnTop = s.vectors.search(knn.vector(), knn.k(), params, filter);
       }
-      List<ScoredDoc> textTop = req.text() == null ? null
-          : s.text.search(req.text(), hybrid ? window : req.size(), filter);
+      Bm25Index.Result textResult = req.text() == null ? null
+          : s.text.searchWithMatches(req.text(), hybrid ? window : req.size(), filter);
+      List<ScoredDoc> textTop = textResult == null ? null : textResult.hits();
 
       List<ScoredDoc> ranked;
       String fusionName = null;
@@ -394,7 +477,7 @@ public final class SearchIndex implements Closeable {
       long micros = (System.nanoTime() - t0) / 1_000;
       searchOps.increment();
       searchMicros.add(micros);
-      return new SearchResponse(micros, hits, new SearchResponse.Profile(
+      return new SearchResponse(micros, totalHits(knnTop, textResult), hits, new SearchResponse.Profile(
           knnTop == null ? null : knnTop.strategy(),
           knnTop == null ? 0 : knnTop.visited(),
           filterMatches,
@@ -404,6 +487,27 @@ public final class SearchIndex implements Closeable {
     } finally {
       lock.readLock().unlock();
     }
+  }
+
+  /**
+   * The number of documents that matched, which is what {@code hits.total} reports, as opposed
+   * to how many were returned. Text matching is exact (every live document containing a query
+   * term, after filters). kNN has no notion of matching beyond the {@code k} neighbours it found,
+   * so like Elasticsearch it counts those. A hybrid query counts the union of both sets.
+   */
+  private static long totalHits(TopDocs knnTop, Bm25Index.Result text) {
+    if (text == null) {
+      return knnTop == null ? 0 : knnTop.hits().size();
+    }
+    long total = text.matches().cardinality();
+    if (knnTop != null) {
+      for (ScoredDoc d : knnTop.hits()) {
+        if (!text.matches().get(d.ord())) {
+          total++;
+        }
+      }
+    }
+    return total;
   }
 
   static Map<String, Object> source(Document doc) {
@@ -539,6 +643,9 @@ public final class SearchIndex implements Closeable {
     List<Document> live = state.liveDocs();
     SnapshotStore.write(dir.resolve(SNAPSHOT_FILE), live);
     wal.truncate();
+    // The write lock is held, so no write is in flight: every future write has a larger sequence
+    // number than any tombstone could guard against, and the tombstones can go.
+    state.ids.values().removeIf(slot -> !slot.live());
     LOG.log(System.Logger.Level.INFO, "flushed index [{0}]: {1} docs in {2} ms", name,
         live.size(), (System.nanoTime() - t0) / 1_000_000);
   }
@@ -561,7 +668,7 @@ public final class SearchIndex implements Closeable {
       ensureOpen();
       List<Document> live = state.liveDocs();
       State fresh = new State(settings);
-      live.parallelStream().forEach(fresh::apply);
+      live.parallelStream().forEach(d -> fresh.apply(d, SNAPSHOT_SEQ)); // no writes in flight
       state = fresh;
       if (dir != null) {
         flushLocked();
@@ -575,7 +682,7 @@ public final class SearchIndex implements Closeable {
     State s = state;
     IndexStats vs = s.vectors.stats();
     Map<String, Object> m = new LinkedHashMap<>();
-    m.put("docs", Map.of("count", s.ids.size(), "deleted", s.deletedCount.get(),
+    m.put("docs", Map.of("count", s.liveCount.get(), "deleted", s.deletedCount.get(),
         "max_ord", s.nextOrd.get()));
     Map<String, Object> vector = new LinkedHashMap<>();
     vector.put("index", vs.description());
@@ -599,7 +706,7 @@ public final class SearchIndex implements Closeable {
   }
 
   public int docCount() {
-    return state.ids.size();
+    return state.liveCount.get();
   }
 
   private void ensureOpen() {

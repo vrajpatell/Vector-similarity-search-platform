@@ -242,4 +242,198 @@ class SearchIndexTest {
       assertThrows(SearchEngine.IndexNotFoundException.class, () -> engine.get("two"));
     }
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // v0.2 regressions
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Many threads race index and delete operations on a handful of ids. Whatever order the threads
+   * finish in, the live state must equal what replaying the write-ahead log produces. Before
+   * writes carried sequence numbers, the in-memory winner and the log's last record for an id
+   * could disagree, so a restart changed documents.
+   */
+  @Test
+  void concurrentWritesToOneIdRecoverToTheVisibleState() throws Exception {
+    IndexSettings settings = new IndexSettings(4, VectorSimilarity.EUCLIDEAN,
+        IndexSettings.IndexType.FLAT, null, null, Durability.ASYNC);
+    Path idxDir = dir.resolve("race");
+    int ids = 8;
+    // the version travels in the text: a unique keyword value per write would allocate a bitset
+    // page per value
+    Map<String, Object> visible = new java.util.HashMap<>();
+    try (SearchIndex idx = SearchIndex.open("race", settings, idxDir)) {
+      ExecutorService pool = Executors.newFixedThreadPool(16);
+      java.util.concurrent.atomic.AtomicInteger version = new java.util.concurrent.atomic.AtomicInteger();
+      List<java.util.concurrent.Future<?>> fs = new ArrayList<>();
+      for (int t = 0; t < 16; t++) {
+        int seed = t;
+        fs.add(pool.submit(() -> {
+          Random rnd = new Random(seed);
+          for (int op = 0; op < 3_000; op++) {
+            String id = "d" + rnd.nextInt(ids);
+            int roll = rnd.nextInt(10);
+            if (roll == 0) {
+              idx.delete(id);
+            } else if (roll == 1) {
+              int v1 = version.incrementAndGet();
+              int v2 = version.incrementAndGet();
+              idx.bulk(List.of(
+                  new BulkOp.Index(new Document(id, new float[] {v1, 0, 0, 1}, "v" + v1, Map.of())),
+                  new BulkOp.Index(new Document(id, new float[] {v2, 0, 0, 1}, "v" + v2, Map.of()))));
+            } else {
+              int v = version.incrementAndGet();
+              idx.index(new Document(id, new float[] {v, 0, 0, 1}, "v" + v, Map.of()));
+            }
+          }
+        }));
+      }
+      for (var f : fs) {
+        f.get();
+      }
+      pool.shutdown();
+      for (int i = 0; i < ids; i++) {
+        Document d = idx.get("d" + i);
+        visible.put("d" + i, d == null ? "deleted" : d.text());
+      }
+      assertEquals(visible.values().stream().filter(v -> !"deleted".equals(v)).count(),
+          (long) idx.docCount());
+    }
+    try (SearchIndex reopened = SearchIndex.open("race", settings, idxDir)) {
+      for (int i = 0; i < ids; i++) {
+        Document d = reopened.get("d" + i);
+        Object v = d == null ? "deleted" : d.text();
+        assertEquals(String.valueOf(visible.get("d" + i)), String.valueOf(v),
+            "d" + i + " recovered differently from what readers saw");
+      }
+    }
+  }
+
+  /**
+   * The race, made deterministic: writer A logs its update, then stalls before applying it;
+   * writer B logs and applies a later update (or a delete) to the same id; A resumes. The log says
+   * B came last, so after a restart B's outcome is what recovery rebuilds. Readers must see the
+   * same thing before the restart. Without sequence numbers, A's late apply overwrote B in memory.
+   */
+  @Test
+  void aStalledEarlierWriteCannotOverwriteALaterOne() throws Exception {
+    for (boolean laterIsDelete : new boolean[] {false, true}) {
+      IndexSettings settings = new IndexSettings(2, VectorSimilarity.EUCLIDEAN,
+          IndexSettings.IndexType.FLAT, null, null, Durability.REQUEST);
+      Path idxDir = dir.resolve("stall-" + laterIsDelete);
+      java.util.concurrent.CountDownLatch aLogged = new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.CountDownLatch bDone = new java.util.concurrent.CountDownLatch(1);
+      try (SearchIndex idx = SearchIndex.open("stall", settings, idxDir)) {
+        idx.index(new Document("x", new float[] {0, 1}, "original", Map.of()));
+        SearchIndex.afterLogHook = () -> {
+          if (Thread.currentThread().getName().equals("writer-A")) {
+            aLogged.countDown();
+            try {
+              bDone.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+        };
+        Thread a = new Thread(() -> idx.index(new Document("x", new float[] {1, 1}, "A", Map.of())),
+            "writer-A");
+        a.start();
+        assertTrue(aLogged.await(10, TimeUnit.SECONDS));
+        if (laterIsDelete) {
+          assertTrue(idx.delete("x"));
+        } else {
+          idx.index(new Document("x", new float[] {2, 1}, "B", Map.of()));
+        }
+        bDone.countDown();
+        a.join();
+        SearchIndex.afterLogHook = null;
+
+        Document seen = idx.get("x");
+        assertEquals(laterIsDelete ? null : "B", seen == null ? null : seen.text());
+        assertEquals(laterIsDelete ? 0 : 1, idx.docCount());
+      } finally {
+        SearchIndex.afterLogHook = null;
+      }
+      try (SearchIndex reopened = SearchIndex.open("stall", settings, idxDir)) {
+        Document recovered = reopened.get("x");
+        assertEquals(laterIsDelete ? null : "B", recovered == null ? null : recovered.text());
+      }
+    }
+  }
+
+  @Test
+  void aWriteWithAnOlderSequenceNumberNeverWins() {
+    IndexSettings settings = new IndexSettings(2, VectorSimilarity.EUCLIDEAN,
+        IndexSettings.IndexType.FLAT, null, null, null);
+    SearchIndex idx = SearchIndex.inMemory("seq", settings);
+    // a bulk that touches one id repeatedly ends with its last operation, though it runs in parallel
+    List<BulkOp> ops = new ArrayList<>();
+    for (int v = 0; v < 200; v++) {
+      ops.add(new BulkOp.Index(new Document("x", new float[] {v, 1}, null, Map.of("v", v))));
+    }
+    ops.add(new BulkOp.Delete("y"));
+    ops.add(new BulkOp.Index(new Document("y", new float[] {1, 1}, null, Map.of("v", "after-delete"))));
+    idx.bulk(ops);
+    assertEquals(199, ((Number) idx.get("x").fields().get("v")).intValue());
+    assertEquals("after-delete", idx.get("y").fields().get("v"));
+    assertEquals(2, idx.docCount());
+  }
+
+  /** Deleted and replaced documents must not count in BM25's document frequency or length. */
+  @Test
+  void bm25StatisticsIgnoreDeletedAndReplacedDocuments() {
+    IndexSettings settings = new IndexSettings(2, VectorSimilarity.EUCLIDEAN,
+        IndexSettings.IndexType.FLAT, null, null, null);
+    SearchIndex churned = SearchIndex.inMemory("churned", settings);
+    SearchIndex clean = SearchIndex.inMemory("clean", settings);
+    for (int i = 0; i < 50; i++) {
+      // noise that will be deleted: inflates df("boot") and the average length
+      churned.index(new Document("n" + i, null, "boot boot boot noise words here " + i, Map.of()));
+    }
+    for (int i = 0; i < 50; i++) {
+      churned.delete("n" + i);
+    }
+    for (int i = 0; i < 20; i++) {
+      String text = (i % 4 == 0 ? "leather boot " : "canvas shoe ") + "item " + i;
+      churned.index(new Document("d" + i, null, "old version " + i, Map.of()));
+      churned.index(new Document("d" + i, null, text, Map.of())); // update replaces it
+      clean.index(new Document("d" + i, null, text, Map.of()));
+    }
+    SearchRequest q = new SearchRequest(null, "leather boot", null, 10, null, false);
+    List<SearchResponse.Hit> a = churned.search(q).hits();
+    List<SearchResponse.Hit> b = clean.search(q).hits();
+    assertEquals(b.size(), a.size());
+    for (int i = 0; i < a.size(); i++) {
+      assertEquals(b.get(i).id(), a.get(i).id());
+      assertEquals(b.get(i).score(), a.get(i).score(), 1e-5);
+    }
+  }
+
+  @Test
+  void totalHitsCountsMatchesNotReturnedHits() {
+    IndexSettings settings = new IndexSettings(16, VectorSimilarity.COSINE,
+        IndexSettings.IndexType.HNSW, null, null, null);
+    SearchIndex idx = SearchIndex.inMemory("totals", settings);
+    float[][] vectors = TestData.clustered(400, 16, 5);
+    for (int i = 0; i < vectors.length; i++) {
+      idx.index(product(i, vectors[i])); // every 10th title contains "waterproof"
+    }
+    idx.delete("p10");
+    SearchResponse text = idx.search(new SearchRequest(null, "waterproof", null, 3, null, false));
+    assertEquals(3, text.hits().size());
+    assertEquals(39, text.totalHits());
+
+    SearchResponse filtered = idx.search(new SearchRequest(null, "waterproof",
+        new Filter.Term("category", "shoes"), 3, null, false));
+    assertEquals(20, filtered.totalHits()); // waterproof shoes: p0, p20, ... p380
+
+    SearchResponse vector = idx.search(new SearchRequest(new KnnQuery(vectors[3], 10,
+        SearchParams.defaults(10)), null, null, 4, null, false));
+    assertEquals(4, vector.hits().size());
+    assertEquals(10, vector.totalHits());
+
+    SearchResponse hybrid = idx.search(new SearchRequest(new KnnQuery(vectors[3], 10,
+        SearchParams.defaults(10)), "waterproof", null, 5, null, false));
+    assertTrue(hybrid.totalHits() >= 39 && hybrid.totalHits() <= 49, "" + hybrid.totalHits());
+  }
 }

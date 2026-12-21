@@ -78,7 +78,8 @@ public record IndexSettings(int dims, VectorSimilarity similarity, IndexType typ
         idx.path("m").asInt(HnswConfig.DEFAULT.m()),
         idx.path("ef_construction").asInt(HnswConfig.DEFAULT.efConstruction()),
         idx.path("exact_selectivity").asDouble(HnswConfig.DEFAULT.exactSelectivity()),
-        idx.path("two_hop_selectivity").asDouble(HnswConfig.DEFAULT.twoHopSelectivity()));
+        idx.path("two_hop_selectivity").asDouble(HnswConfig.DEFAULT.twoHopSelectivity()),
+        idx.path("exact_cost_ratio").asDouble(HnswConfig.DEFAULT.exactCostRatio()));
     int nlist = idx.path("nlist").asInt(256);
     IvfConfig ivf = new IvfConfig(
         nlist,
@@ -105,6 +106,7 @@ public record IndexSettings(int dims, VectorSimilarity similarity, IndexType typ
         idx.put("ef_construction", hnsw.efConstruction());
         idx.put("exact_selectivity", hnsw.exactSelectivity());
         idx.put("two_hop_selectivity", hnsw.twoHopSelectivity());
+        idx.put("exact_cost_ratio", hnsw.exactCostRatio());
       }
       case IVF -> {
         idx.put("nlist", ivf.nlist());

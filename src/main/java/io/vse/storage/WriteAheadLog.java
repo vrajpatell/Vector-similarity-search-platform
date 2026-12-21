@@ -44,9 +44,22 @@ public final class WriteAheadLog implements Closeable {
   private long writtenPosition;
   private volatile long syncedPosition;
   private long fsyncCount;
+  /** Sequence number of the next record; assigned under writeLock, so it follows log order. */
+  private long nextSeq;
 
   public WriteAheadLog(Path path, Durability durability, long asyncIntervalMillis)
       throws IOException {
+    this(path, durability, asyncIntervalMillis, 0);
+  }
+
+  /**
+   * @param firstSeq sequence number for the first record appended by this instance. Sequence
+   *     numbers keep increasing across {@link #truncate()}, so callers that compare them (to
+   *     order concurrent writes to one document) never see them go backwards.
+   */
+  public WriteAheadLog(Path path, Durability durability, long asyncIntervalMillis, long firstSeq)
+      throws IOException {
+    this.nextSeq = firstSeq;
     this.path = path;
     this.durability = durability;
     this.channel = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
@@ -67,28 +80,44 @@ public final class WriteAheadLog implements Closeable {
     }
   }
 
-  /** Appends one record and, under REQUEST durability, returns only once it is on disk. */
-  public void append(byte op, byte[] payload) {
+  /**
+   * Appends one record and, under REQUEST durability, returns only once it is on disk.
+   *
+   * @return the record's sequence number: records appended later always get larger numbers
+   */
+  public long append(byte op, byte[] payload) {
     long end;
+    long seq;
     synchronized (writeLock) {
       end = write(op, payload);
+      seq = nextSeq++;
     }
     if (durability == Durability.REQUEST) {
       syncTo(end);
     }
+    return seq;
   }
 
-  /** Appends a batch of records with a single fsync (used by the bulk API). */
-  public void appendAll(Iterable<Entry> entries) {
+  /**
+   * Appends a batch of records with a single fsync (used by the bulk API).
+   *
+   * @return the sequence number of the first record; the batch's records are numbered
+   *     consecutively in iteration order
+   */
+  public long appendAll(Iterable<Entry> entries) {
     long end = -1;
+    long first;
     synchronized (writeLock) {
+      first = nextSeq;
       for (Entry e : entries) {
         end = write(e.op(), e.payload());
+        nextSeq++;
       }
     }
     if (end >= 0 && durability == Durability.REQUEST) {
       syncTo(end);
     }
+    return first;
   }
 
   private long write(byte op, byte[] payload) {
@@ -184,8 +213,31 @@ public final class WriteAheadLog implements Closeable {
     channel.close();
   }
 
+  /** Thrown when a damaged record is followed by intact ones: truncating would lose writes. */
+  public static final class CorruptedLogException extends IOException {
+    CorruptedLogException(String message) {
+      super(message);
+    }
+  }
+
   /**
-   * Replays every intact record in order. A torn or corrupt tail is truncated away.
+   * Set to {@code true} to make replay truncate a corrupted log at the damage instead of failing,
+   * accepting the loss of every record after it. An operator's decision, never a default.
+   */
+  public static final String TRUNCATE_CORRUPTED_PROPERTY = "vse.wal.truncateCorrupted";
+
+  private static final int MAX_RECORD_BYTES = 256 << 20;
+  private static final int SCAN_WINDOW_BYTES = 64 << 20;
+
+  /**
+   * Replays every intact record in order.
+   *
+   * <p>A damaged <em>tail</em> (the last record is cut short or fails its checksum, as happens
+   * when the process dies mid-write) is truncated away: those writes were never acknowledged
+   * under REQUEST durability. A damaged record <em>followed by intact records</em> is different:
+   * it is corruption of data that was acknowledged, and truncating there would silently drop
+   * every later write. Replay then fails with {@link CorruptedLogException} unless the
+   * {@value #TRUNCATE_CORRUPTED_PROPERTY} system property opts in to the loss.
    *
    * @return number of records replayed
    */
@@ -222,6 +274,18 @@ public final class WriteAheadLog implements Closeable {
         pos += HEADER + len;
       }
       if (pos < size) {
+        long intact = findIntactRecord(ch, pos + 1, size);
+        if (intact >= 0) {
+          String message = "write-ahead log " + path + " is corrupted at byte " + pos
+              + ", and intact data follows (from byte " + intact + "); truncating would lose "
+              + "acknowledged writes. Restore the file from a backup, or start with -D"
+              + TRUNCATE_CORRUPTED_PROPERTY + "=true to accept losing the "
+              + (size - pos) + " bytes after the damage.";
+          if (!Boolean.getBoolean(TRUNCATE_CORRUPTED_PROPERTY)) {
+            throw new CorruptedLogException(message);
+          }
+          LOG.log(System.Logger.Level.ERROR, message + " Truncating as requested.");
+        }
         LOG.log(System.Logger.Level.WARNING,
             "truncating {0} bytes of torn/corrupt write-ahead log tail in {1}", size - pos, path);
         ch.truncate(pos);
@@ -229,6 +293,38 @@ public final class WriteAheadLog implements Closeable {
       }
     }
     return count;
+  }
+
+  /**
+   * Returns the offset of the first complete record with a valid checksum at or after
+   * {@code from}, or -1 if there is none. A torn tail is at most one partial record, so in the
+   * crash case this scans a few bytes. At most {@link #SCAN_WINDOW_BYTES} are scanned; a longer
+   * tail with nothing intact in that window is reported as {@code from}, i.e. treated as
+   * corruption, because a single torn write is never that long in practice.
+   */
+  static long findIntactRecord(FileChannel ch, long from, long size) throws IOException {
+    if (from >= size) {
+      return -1;
+    }
+    ByteBuffer tail = ByteBuffer.allocate((int) Math.min(size - from, SCAN_WINDOW_BYTES));
+    readFully(ch, tail, from);
+    byte[] b = tail.array();
+    int n = tail.capacity();
+    for (int i = 0; i + HEADER + 1 <= n; i++) {
+      int len = ((b[i] & 0xff) << 24) | ((b[i + 1] & 0xff) << 16) | ((b[i + 2] & 0xff) << 8)
+          | (b[i + 3] & 0xff);
+      if (len < 1 || len > MAX_RECORD_BYTES || i + HEADER + len > n) {
+        continue;
+      }
+      int expected = ((b[i + 4] & 0xff) << 24) | ((b[i + 5] & 0xff) << 16)
+          | ((b[i + 6] & 0xff) << 8) | (b[i + 7] & 0xff);
+      CRC32C crc = new CRC32C();
+      crc.update(b, i + HEADER, len);
+      if ((int) crc.getValue() == expected) {
+        return from + i;
+      }
+    }
+    return size - from > SCAN_WINDOW_BYTES ? from : -1;
   }
 
   private static void readFully(FileChannel ch, ByteBuffer buf, long position) throws IOException {

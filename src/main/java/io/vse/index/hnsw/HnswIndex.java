@@ -369,12 +369,20 @@ public final class HnswIndex implements VectorIndex {
   }
 
   /** Chooses a filter execution strategy from selectivity (only when the caller asked for AUTO). */
-  FilterStrategy plan(FilterStrategy requested, int matching, int total, int ef) {
+  /**
+   * The AUTO planner. Exact wins whenever scanning the matches is cheaper than a graph search,
+   * which depends on how many documents match, not on what fraction of the index they are: a
+   * 20% filter is 1,000 documents in a 5k index (scan them) but 20,000 in a 100k one (use the
+   * graph). Between graph strategies, selectivity decides: two-hop pays off once most nodes a
+   * plain traversal would score are filtered out.
+   */
+  public FilterStrategy plan(FilterStrategy requested, int matching, int total, int ef) {
     if (requested != FilterStrategy.AUTO) {
       return requested;
     }
     double selectivity = matching / (double) Math.max(1, total);
-    if (matching <= ef || selectivity < config.exactSelectivity()) {
+    double exactBudget = config.exactCostRatio() * ef * (double) config.m();
+    if (matching <= ef || selectivity < config.exactSelectivity() || matching <= exactBudget) {
       return FilterStrategy.EXACT;
     }
     if (selectivity < config.twoHopSelectivity()) {
