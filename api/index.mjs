@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { accessSync, constants, cpSync, chmodSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 let worker, graphKey, graphQueue = Promise.resolve(), busy = false;
 function start() {
@@ -48,13 +49,28 @@ function limits(obj,fields) {
     if (n !== undefined) check(Number.isSafeInteger(n) && n > 0 && n <= max, key+' must be between 1 and '+max);
   }
 }
+// The visitor's address as Vercel's edge reports it. The engine rate-limits per visitor with it;
+// only this adapter can reach the engine's loopback port, so the header cannot be spoofed there.
+const request = new AsyncLocalStorage();
+function clientAddress(req) {
+  const real = req.headers['x-real-ip'];
+  const fwd = req.headers['x-forwarded-for'];
+  const ip = (typeof real === 'string' && real) || (typeof fwd === 'string' && fwd.split(',')[0].trim());
+  return ip && /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : undefined;
+}
 async function call(path,body) {
+  const visitor = request.getStore()?.visitor;
+  const headers = {...(visitor ? {'x-forwarded-for':visitor} : {}),
+    ...(body===undefined ? {} : {'content-type':'application/json'})};
   const r = await fetch((await start())+path, {
-    method: body===undefined ? 'GET':'POST', signal:AbortSignal.timeout(18000),
-    ...(body===undefined?{}:{headers:{'content-type':'application/json'},body:JSON.stringify(body)})
+    method: body===undefined ? 'GET':'POST', signal:AbortSignal.timeout(18000), headers,
+    ...(body===undefined?{}:{body:JSON.stringify(body)})
   });
   const data = await r.json();
-  if (!r.ok) throw Object.assign(new Error(data.error?.reason || 'Engine error'),{status:r.status});
+  if (!r.ok) {
+    throw Object.assign(new Error(data.error?.reason || 'Engine error'),
+      {status:r.status, retryAfter:r.headers.get('retry-after')});
+  }
   return data;
 }
 
@@ -62,7 +78,7 @@ async function call(path,body) {
 async function graph(path,b) {
   const {n=1500,m=6,ef_construction=48,clusters=9} = b.graph ?? b;
   const spec = {n,m,ef_construction,clusters};
-  limits(spec,{n:2500,m:16,ef_construction:128,clusters:64});
+  limits(spec,{n:2000,m:16,ef_construction:128,clusters:64});
   limits(b,{ef:500,k:50});
   const key = JSON.stringify(spec);
   const result = graphQueue.then(async()=>{
@@ -103,9 +119,13 @@ async function benchmark(b) {
   } finally { busy=false; }
 }
 
-const read = /^\/(?:_health|_stats|_cat\/indices|_bench\/_defaults|demo-(?:products|flat|ivf)(?:\/(?:_stats|_count|_doc\/p\d{1,4}))?)$/;
+const read = /^\/(?:_health(?:\/(?:live|ready))?|_metrics|_stats|_cat\/indices|_bench\/_defaults|demo-(?:products|flat|ivf)(?:\/(?:_stats|_count|_doc\/p\d{1,4}))?)$/;
 const search = /^\/demo-(?:products|flat|ivf)\/_search$/;
-export default async function handler(req,res) {
+export default function handler(req,res) {
+  return request.run({visitor:clientAddress(req)}, () => handle(req,res));
+}
+
+async function handle(req,res) {
   res.setHeader('Cache-Control','no-store');
   try {
     const url = new URL(req.url,'https://demo.local');
@@ -132,6 +152,7 @@ export default async function handler(req,res) {
     return res.json(await call(path,body));
   } catch (e) {
     if (!e.status || e.status>=500) console.error('Demo error:',e.message);
+    if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
     return res.status(e.status || 503).json({error:{reason:e.status<500?e.message:'Search worker unavailable. Retry shortly.'}});
   }
 }

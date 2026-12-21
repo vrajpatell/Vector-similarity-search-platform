@@ -21,7 +21,7 @@ edit('index.html',[
   ['Quick · 20k×64','Quick · 1k×32'],['Standard · 100k×128','Standard · 5k×64'],
   ['Results stream in as each configuration finishes.','Results appear together after the run. Shared compute can affect timing.'],
   [/<select id="bench-history".*?<\/select>/,''],[/<button class="btn" type="button" id="bench-cancel".*?<\/button>/,''],
-  ['max="6000"','max="2500"'],['max="32"','max="16"'],['name="ef_construction"','name="ef_construction" max="128"'],
+  ['max="6000"','max="2000"'],['max="32"','max="16"'],['name="ef_construction"','name="ef_construction" max="128"'],
   ['name="nprobe"','name="nprobe" max="128"']
 ]);
 edit('app.js',[
