@@ -57,7 +57,8 @@ jobs:
         run: |
           java -cp target/vse.jar io.vse.bench.ReportValidator bench-report.json bench/thresholds.json
           java -cp target/vse.jar io.vse.bench.ReportValidator bench-planner.json bench/thresholds-planner.json
-      - run: python3 bench/check-planner.py bench-planner.json 20000x64\n      - name: Summary
+      - run: python3 bench/check-planner.py bench-planner.json 20000x64
+      - name: Summary
         if: always()
         run: |
           for f in bench-report.json bench-planner.json; do
@@ -130,7 +131,8 @@ jobs:
         run: |
           java -Xmx1g -jar target/vse.jar --data "$RUNNER_TEMP/vse-data" > "$RUNNER_TEMP/vse.log" 2>&1 &
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:9400/_health && break; sleep 1; done
-      - run: >-
+      - shell: bash
+        run: >-
           java -cp target/vse.jar io.vse.es.EsCompare --es http://localhost:9200
           --vse http://127.0.0.1:9400 --n 10000 --dims 64 --queries 300 --clients 1,4,8 --json es-compare.json
           | tee -a "$GITHUB_STEP_SUMMARY"
