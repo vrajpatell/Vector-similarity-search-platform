@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
  * tombstones out, as they always have. A force merge rebuilds the index from live documents.
  * All structures accept concurrent, out-of-order inserts.
  */
-final class MetadataIndex {
+public final class MetadataIndex {
 
   private final ConcurrentHashMap<String, ConcurrentHashMap<String, PostingList>> keywords =
       new ConcurrentHashMap<>();
@@ -36,7 +36,7 @@ final class MetadataIndex {
   private final ConcurrentHashMap<String, PostingList> present = new ConcurrentHashMap<>();
 
   /** Indexes the metadata of the document at {@code ord}. */
-  void add(int ord, Map<String, Object> fields) {
+  public void add(int ord, Map<String, Object> fields) {
     for (Map.Entry<String, Object> f : fields.entrySet()) {
       Object value = f.getValue();
       if (value == null) {
@@ -68,13 +68,14 @@ final class MetadataIndex {
   }
 
   /** Ordinals below {@code max} whose {@code field} holds a value matching {@code value}. */
-  BitSet term(String field, Object value, int max) {
+  public BitSet term(String field, Object value, int max) {
     BitSet out = new BitSet(max);
     orTerm(out, field, value, max);
     return out;
   }
 
-  void orTerm(BitSet out, String field, Object value, int max) {
+  /** ORs the ordinals below {@code max} that match {@code value} into {@code out}. */
+  public void orTerm(BitSet out, String field, Object value, int max) {
     Map<String, PostingList> byValue = keywords.get(field);
     if (byValue == null) {
       return;
@@ -92,7 +93,7 @@ final class MetadataIndex {
    * comparing every numeric value with {@code >=, >, <=, <}: a null bound is open, and a NaN bound
    * matches nothing.
    */
-  BitSet range(String field, Double gte, Double gt, Double lte, Double lt, int max) {
+  public BitSet range(String field, Double gte, Double gt, Double lte, Double lt, int max) {
     BitSet out = new BitSet(max);
     ConcurrentSkipListMap<Double, PostingList> sorted = numeric.get(field);
     if (sorted == null || isNaN(gte) || isNaN(gt) || isNaN(lte) || isNaN(lt)) {
@@ -133,7 +134,7 @@ final class MetadataIndex {
   }
 
   /** Ordinals below {@code max} whose {@code field} is present and not null. */
-  BitSet exists(String field, int max) {
+  public BitSet exists(String field, int max) {
     BitSet out = new BitSet(max);
     PostingList list = present.get(field);
     if (list != null) {
@@ -143,7 +144,7 @@ final class MetadataIndex {
   }
 
   /** Memory accounting, reported under {@code metadata} in index stats. */
-  Map<String, Object> stats() {
+  public Map<String, Object> stats() {
     long[] kinds = new long[PostingList.Kind.values().length];
     long postingBytes = 0;
     long keyBytes = 0;
@@ -187,7 +188,7 @@ final class MetadataIndex {
     return m;
   }
 
-  long estimatedBytes() {
+  public long estimatedBytes() {
     return ((Number) stats().get("estimated_bytes")).longValue();
   }
 
