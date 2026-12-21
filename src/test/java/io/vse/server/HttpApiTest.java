@@ -121,6 +121,35 @@ class HttpApiTest {
   }
 
   @Test
+  void backupApiCreatesVerifiesAndRestoresAsANewIndex() throws Exception {
+    assertEquals(400, call("PUT", "/_backup/b1", "{}").status(), "disabled without --backup-dir");
+    engine.setBackupDir(dir.resolve("backups"));
+    call("PUT", "/products", "{\"dims\": 2}");
+    for (int i = 0; i < 20; i++) {
+      call("PUT", "/products/_doc/" + i, "{\"vector\": [" + i + ", 1], \"n\": " + i + "}");
+    }
+    Resp created = call("PUT", "/_backup/b1", "{\"indices\": [\"products\"]}");
+    assertEquals(200, created.status(), String.valueOf(created.body()));
+    assertEquals(20, created.body().at("/indices/products/docs").asInt());
+    assertEquals(409, call("PUT", "/_backup/b1", "{}").status());
+    assertEquals("b1", call("GET", "/_backup", null).body().at("/backups/0/name").asText());
+    assertEquals(200, call("GET", "/_backup/b1", null).status());
+    assertEquals(404, call("GET", "/_backup/nope", null).status());
+    assertEquals(400, call("GET", "/_backup/..", null).status());
+    assertEquals(400, call("POST", "/_backup/b1/_restore", "{\"index\": \"products\"}").status(),
+        "restoring over the live index is refused");
+    Resp restored = call("POST", "/_backup/b1/_restore",
+        "{\"index\": \"products\", \"as\": \"products-copy\"}");
+    assertEquals(200, restored.status(), String.valueOf(restored.body()));
+    assertEquals(20, call("GET", "/products-copy/_count", null).body().get("count").asInt());
+
+    JsonNode health = call("GET", "/_health", null).body();
+    assertEquals("green", health.get("status").asText());
+    assertEquals(0, health.get("unavailable_indices").asInt());
+    assertTrue(call("GET", "/_stats", null).body().at("/node/disk/free_bytes").asLong() > 0);
+  }
+
+  @Test
   void errorsUseElasticsearchShape() throws Exception {
     Resp missing = call("POST", "/nope/_search", "{}");
     assertEquals(404, missing.status());
