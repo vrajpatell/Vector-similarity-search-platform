@@ -200,7 +200,7 @@ public final class SearchEngine implements Closeable {
     validateName(target);
     String suffix = Long.toHexString(java.util.concurrent.ThreadLocalRandom.current().nextLong()
         & 0xffffffffL);
-    return create(target + STAGING_MARK + suffix, settings);
+    return createUnchecked(target + STAGING_MARK + suffix, settings);
   }
 
   /**
@@ -273,6 +273,16 @@ public final class SearchEngine implements Closeable {
   }
 
   public SearchIndex create(String name, IndexSettings settings) throws IOException {
+    validateName(name);
+    if (isStaging(name)) {
+      // Startup treats such names as leftovers of an interrupted load and listings hide them.
+      throw new IllegalArgumentException("invalid index name [" + name + "]: names containing ["
+          + STAGING_MARK + "] are reserved for staging indices");
+    }
+    return createUnchecked(name, settings);
+  }
+
+  private SearchIndex createUnchecked(String name, IndexSettings settings) throws IOException {
     validateName(name);
     synchronized (indices) {
       if (indices.containsKey(name) || failed.containsKey(name)) {

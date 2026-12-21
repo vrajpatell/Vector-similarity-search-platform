@@ -28,6 +28,17 @@ class DemoDataTest {
   }
 
   @Test
+  void stagingNamesAreReservedButStagingStillWorks() throws Exception {
+    try (SearchEngine engine = new SearchEngine(dir, 1 << 20)) {
+      IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
+          engine.create("a.staging-1", IndexSettings.hnsw(4, VectorSimilarity.COSINE)));
+      assertTrue(e.getMessage().contains("reserved"), e.getMessage());
+      DemoData.load(engine, "fresh", 20, 8, "hnsw", false);
+      assertEquals(20, engine.get("fresh").docCount());
+    }
+  }
+
+  @Test
   void refusesToReplaceAnExistingIndexUnlessAsked() throws Exception {
     try (SearchEngine engine = new SearchEngine(dir, 1 << 20)) {
       production(engine);
