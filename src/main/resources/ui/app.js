@@ -166,11 +166,11 @@ function renderIndices() {
   const docs = indices.reduce((s, i) => s + i.docs, 0);
   const mb = indices.reduce((s, i) => s + i.hotBytes, 0) / 1048576;
   const metaMb = indices.reduce((s, i) => s + i.metaBytes, 0) / 1048576;
-  const heap = nodeMemory ? `JVM heap ${fmtMb(nodeMemory.heap_used_bytes / 1048576)} of ${fmtMb(nodeMemory.heap_max_bytes / 1048576)} MB` : "vectors + index structures";
+  const heap = nodeMemory ? `JVM heap ${fmtMb(nodeMemory.heap_used_bytes / 1048576)} of ${fmtMb(nodeMemory.heap_max_bytes / 1048576)} MB` : "active vector index data";
   $("#overview-stats").innerHTML =
     stat("Indices", fmtInt(indices.length), indices.map((i) => i.index).slice(0, 3).join(", ") || "none yet") +
     stat("Documents", fmtCompact(docs), serverLimits ? `across all indices · ${serverLimits.cores} CPU cores` : "across all indices") +
-    stat("Vector memory", `${fmtMb(mb)} MB`, heap) +
+    stat("Vector working set", `${fmtMb(mb)} MB`, `estimated · ${heap}`) +
     stat("Metadata memory", `${fmtMb(metaMb)} MB`, "filter postings, estimated");
 }
 
@@ -707,7 +707,7 @@ function renderMemory(rows) {
   $("#chart-memory").style.height = `${Math.max(120, items.length * 40)}px`;
   Charts.hbars($("#chart-memory"), {
     items, format: (v) => `${fmtMb(v)} MB`, colorVar: "--series-1",
-    tip: (it) => [["resident", `${fmtMb(it.value)} MB`], ["index", it.row.index_description], ["build", `${it.row.build_seconds.toFixed(2)} s`]],
+    tip: (it) => [["working set (est.)", `${fmtMb(it.value)} MB`], ["index", it.row.index_description], ["build", `${it.row.build_seconds.toFixed(2)} s`]],
   });
 }
 

@@ -66,7 +66,7 @@
     <div class="card">
       <div class="card-head"><h2>Indices</h2><button class="btn small" id="refresh-indices" type="button">Refresh</button></div>
       <div class="table-wrap"><table class="data-table" id="indices-table">
-        <thead><tr><th>Index</th><th>Type</th><th class="num">Dims</th><th class="num">Docs</th><th class="num">Vector MB</th><th class="num" title="Estimated heap held by metadata postings (term, range and exists filters)">Metadata MB</th><th></th></tr></thead>
+        <thead><tr><th>Index</th><th>Type</th><th class="num">Dims</th><th class="num">Docs</th><th class="num" title="Estimated working set: data a search touches (graph or codes plus vectors). The JVM also holds full vectors for rescoring and text postings.">Est. vector MB</th><th class="num" title="Estimated heap held by metadata postings (term, range and exists filters)">Metadata MB</th><th></th></tr></thead>
         <tbody></tbody>
       </table></div>
     </div>
@@ -243,7 +243,7 @@
       </div>
 
       <div class="card chart-card" id="chart-memory-card" hidden>
-        <div class="card-head"><div><h2>Resident memory by index</h2><p class="muted sub">Memory that must stay hot for fast search. Quantized IVF keeps only codes hot; full vectors are read only to rescore.</p></div></div>
+        <div class="card-head"><div><h2>Estimated working set by index</h2><p class="muted sub">This estimate covers frequently accessed index data. The JVM also holds full vectors for rescoring, metadata and text postings.</p></div></div>
         <div class="chart" id="chart-memory" style="height:200px"></div>
       </div>
 

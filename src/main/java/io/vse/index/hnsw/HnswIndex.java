@@ -92,7 +92,16 @@ public final class HnswIndex implements VectorIndex {
     }
   }
 
+  private final java.util.function.DoubleSupplier levelRandom;
+
   public HnswIndex(int dims, VectorSimilarity similarity, HnswConfig config) {
+    this(dims, similarity, config, () -> ThreadLocalRandom.current().nextDouble());
+  }
+
+  /** Supply a seeded random source for reproducible, single-threaded graph visualizations. */
+  public HnswIndex(int dims, VectorSimilarity similarity, HnswConfig config,
+                   java.util.function.DoubleSupplier levelRandom) {
+    this.levelRandom = java.util.Objects.requireNonNull(levelRandom);
     if (dims <= 0) {
       throw new IllegalArgumentException("dims must be > 0");
     }
@@ -223,7 +232,7 @@ public final class HnswIndex implements VectorIndex {
   }
 
   private int randomLevel() {
-    double r = ThreadLocalRandom.current().nextDouble();
+    double r = levelRandom.getAsDouble();
     int level = (int) Math.floor(-Math.log(1.0 - r) * levelMultiplier);
     return Math.min(level, 24);
   }
