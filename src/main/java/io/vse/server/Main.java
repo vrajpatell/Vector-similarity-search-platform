@@ -11,10 +11,12 @@ import java.nio.file.Path;
  *   java -jar target/vse.jar [--host 127.0.0.1] [--port 9400] [--data ./data]
  *                            [--flush-threshold-mb 64]
  *                            [--security open|api-key|read-only] [--api-keys-file keys.json]
+ *                            [--backup-dir ./backups] [--disk-min-free-mb 512]
  * </pre>
  *
  * Every option can also be supplied as an environment variable: VSE_HOST, VSE_PORT, VSE_DATA,
- * VSE_FLUSH_THRESHOLD_MB, VSE_SECURITY, VSE_API_KEYS_FILE.
+ * VSE_FLUSH_THRESHOLD_MB, VSE_SECURITY, VSE_API_KEYS_FILE, VSE_BACKUP_DIR,
+ * VSE_DISK_MIN_FREE_MB.
  *
  * <p>The server binds to loopback by default. Listening on another address needs an explicit
  * security choice (see {@link Security#configure}); otherwise it refuses to start.
@@ -39,6 +41,16 @@ public final class Main {
       return;
     }
     SearchEngine engine = new SearchEngine(data, flushMb * 1024 * 1024);
+    engine.setMinFreeDiskBytes(Long.parseLong(
+        option(args, "--disk-min-free-mb", "VSE_DISK_MIN_FREE_MB", "512")) << 20);
+    String backups = option(args, "--backup-dir", "VSE_BACKUP_DIR", null);
+    if (backups != null) {
+      engine.setBackupDir(Path.of(backups));
+    }
+    if (!engine.failedIndices().isEmpty()) {
+      System.out.println("WARNING: indices unavailable (files left untouched): "
+          + engine.failedIndices().keySet());
+    }
     HttpApi api = new HttpApi(engine, host, port, security);
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
       System.out.println("shutting down: flushing indices...");

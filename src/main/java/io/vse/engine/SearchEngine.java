@@ -22,7 +22,15 @@ public final class SearchEngine implements Closeable {
   private final Path dataDir;
   private final long flushThresholdBytes;
   private final ConcurrentHashMap<String, SearchIndex> indices = new ConcurrentHashMap<>();
+  /** Indices whose files could not be opened, with the reason. Their files are left untouched. */
+  private final ConcurrentHashMap<String, String> failed = new ConcurrentHashMap<>();
   private final ScheduledExecutorService maintenance;
+  private final java.nio.channels.FileChannel lockChannel;
+  private final java.nio.channels.FileLock dataLock;
+  private volatile long minFreeDiskBytes = 512L << 20;
+  private volatile java.util.function.LongSupplier freeSpace;
+  private volatile long lastFreeBytes = -1;
+  private volatile String diskBlock;
 
   /**
    * @param dataDir root directory, or {@code null} for a purely in-memory engine
@@ -34,10 +42,45 @@ public final class SearchEngine implements Closeable {
     if (dataDir != null) {
       Path root = dataDir.resolve("indices");
       Files.createDirectories(root);
+      // One process per data directory: a second writer would interleave WAL records.
+      lockChannel = java.nio.channels.FileChannel.open(dataDir.resolve("node.lock"),
+          java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+      java.nio.channels.FileLock acquired;
+      try {
+        acquired = lockChannel.tryLock();
+      } catch (java.nio.channels.OverlappingFileLockException e) {
+        acquired = null;
+      }
+      if (acquired == null) {
+        lockChannel.close();
+        throw new IOException("data directory " + dataDir.toAbsolutePath() + " is in use by "
+            + "another vse process (node.lock is held)");
+      }
+      dataLock = acquired;
+      Path store = dataDir;
+      freeSpace = () -> {
+        try {
+          return Files.getFileStore(store).getUsableSpace();
+        } catch (IOException e) {
+          return -1;
+        }
+      };
       try (var dirs = Files.list(root)) {
         for (Path d : dirs.filter(Files::isDirectory).toList()) {
           String name = d.getFileName().toString();
-          indices.put(name, SearchIndex.open(name, SearchIndex.readSettings(d), d));
+          SearchIndex opened;
+          try {
+            opened = SearchIndex.open(name, SearchIndex.readSettings(d), d);
+          } catch (IOException | RuntimeException e) {
+            // Keep serving the other indices; leave this one's files exactly as they are.
+            failed.put(name, String.valueOf(e.getMessage()));
+            LOG.log(System.Logger.Level.ERROR, "index [" + name + "] failed to open and is "
+                + "unavailable; its files were not modified. Restore it from a backup or repair "
+                + "it, then restart.", e);
+            continue;
+          }
+          opened.setWriteBlock(() -> diskBlock);
+          indices.put(name, opened);
           if (isStaging(name)) {
             LOG.log(System.Logger.Level.WARNING, "index [" + name + "] is a staging index left "
                 + "by an interrupted load; it was kept. Delete it once you have checked it.");
@@ -52,12 +95,81 @@ public final class SearchEngine implements Closeable {
         }
       }
     }
+    else {
+      lockChannel = null;
+      dataLock = null;
+      freeSpace = () -> -1;
+    }
+    checkDisk();
     maintenance = Executors.newSingleThreadScheduledExecutor(r -> {
       Thread t = new Thread(r, "engine-maintenance");
       t.setDaemon(true);
       return t;
     });
     maintenance.scheduleWithFixedDelay(this::backgroundFlush, 5, 5, TimeUnit.SECONDS);
+    maintenance.scheduleWithFixedDelay(this::checkDisk, 1, 1, TimeUnit.SECONDS);
+  }
+
+  /**
+   * Refuse new documents while the data directory's file system has less than {@code bytes}
+   * free (0 disables the check). Reads, searches and deletes continue.
+   */
+  public void setMinFreeDiskBytes(long bytes) {
+    this.minFreeDiskBytes = bytes;
+    checkDisk();
+  }
+
+  /** Test hook: replaces the free-space probe. */
+  void setFreeSpaceProbe(java.util.function.LongSupplier probe) {
+    this.freeSpace = probe;
+    checkDisk();
+  }
+
+  void checkDisk() {
+    long free = freeSpace.getAsLong();
+    lastFreeBytes = free;
+    long min = minFreeDiskBytes;
+    String block = free >= 0 && min > 0 && free < min
+        ? "the data directory has " + (free >> 20) + " MiB free, below the " + (min >> 20)
+            + " MiB minimum (--disk-min-free-mb)" : null;
+    if (block != null && diskBlock == null) {
+      LOG.log(System.Logger.Level.ERROR, "refusing new documents: " + block);
+    } else if (block == null && diskBlock != null) {
+      LOG.log(System.Logger.Level.INFO, "disk space recovered; accepting documents again");
+    }
+    diskBlock = block;
+  }
+
+  /** Disk state for health and stats: free bytes (-1 if unknown), minimum, and block reason. */
+  public Map<String, Object> diskStats() {
+    Map<String, Object> m = new java.util.LinkedHashMap<>();
+    m.put("free_bytes", lastFreeBytes);
+    m.put("min_free_bytes", minFreeDiskBytes);
+    m.put("writes_blocked", diskBlock != null);
+    if (diskBlock != null) {
+      m.put("reason", diskBlock);
+    }
+    return m;
+  }
+
+  /** Indices that exist on disk but could not be opened, with the reason. */
+  public Map<String, String> failedIndices() {
+    return new TreeMap<>(failed);
+  }
+
+  public Path dataDir() {
+    return dataDir;
+  }
+
+  private volatile Path backupDir;
+
+  /** Where {@code /_backup} writes and reads backups; null disables the backup API. */
+  public void setBackupDir(Path dir) {
+    this.backupDir = dir;
+  }
+
+  public Path backupDir() {
+    return backupDir;
   }
 
   public static SearchEngine inMemory() throws IOException {
@@ -142,6 +254,7 @@ public final class SearchEngine implements Closeable {
         throw e;
       }
       SearchIndex opened = SearchIndex.open(target, SearchIndex.readSettings(targetDir), targetDir);
+      opened.setWriteBlock(() -> diskBlock);
       indices.put(target, opened);
       indices.remove(staging);
       if (previous != null) {
@@ -162,11 +275,12 @@ public final class SearchEngine implements Closeable {
   public SearchIndex create(String name, IndexSettings settings) throws IOException {
     validateName(name);
     synchronized (indices) {
-      if (indices.containsKey(name)) {
+      if (indices.containsKey(name) || failed.containsKey(name)) {
         throw new IndexAlreadyExistsException(name);
       }
       SearchIndex index = dataDir == null ? SearchIndex.inMemory(name, settings)
           : SearchIndex.open(name, settings, dataDir.resolve("indices").resolve(name));
+      index.setWriteBlock(() -> diskBlock);
       indices.put(name, index);
       return index;
     }
@@ -174,6 +288,9 @@ public final class SearchEngine implements Closeable {
 
   public SearchIndex get(String name) {
     SearchIndex index = indices.get(name);
+    if (index == null && failed.containsKey(name)) {
+      throw new IndexUnavailableException(name, failed.get(name));
+    }
     if (index == null) {
       throw new IndexNotFoundException(name);
     }
@@ -186,6 +303,10 @@ public final class SearchEngine implements Closeable {
 
   public void delete(String name) throws IOException {
     synchronized (indices) {
+      if (failed.containsKey(name)) {
+        throw new IndexUnavailableException(name, failed.get(name)
+            + "; failed indices are never deleted through the API, remove their files by hand");
+      }
       SearchIndex index = indices.remove(name);
       if (index == null) {
         throw new IndexNotFoundException(name);
@@ -222,6 +343,17 @@ public final class SearchEngine implements Closeable {
         LOG.log(System.Logger.Level.WARNING, "flush on close of [" + index.name() + "] failed", e);
       }
       index.close();
+    }
+    if (dataLock != null) {
+      dataLock.release();
+      lockChannel.close();
+    }
+  }
+
+  /** The index exists on disk but failed to open (e.g. a corrupted snapshot or log). */
+  public static final class IndexUnavailableException extends RuntimeException {
+    public IndexUnavailableException(String name, String reason) {
+      super("index [" + name + "] is unavailable: " + reason);
     }
   }
 

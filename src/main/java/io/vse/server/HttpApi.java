@@ -137,10 +137,16 @@ public final class HttpApi implements AutoCloseable {
       LOG.log(System.Logger.Level.INFO, "denied " + ex.getRequestMethod() + " "
           + ex.getRequestURI().getRawPath() + ": " + e.getMessage());
       response = error(e.status, e.type, e.getMessage());
+    } catch (SearchIndex.WritesBlockedException e) {
+      response = error(507, "insufficient_storage_exception", e.getMessage());
+    } catch (SearchEngine.IndexUnavailableException e) {
+      response = error(503, "index_unavailable_exception", e.getMessage());
     } catch (SearchEngine.IndexNotFoundException e) {
       response = error(404, "index_not_found_exception", e.getMessage());
     } catch (SearchEngine.IndexAlreadyExistsException e) {
       response = error(400, "resource_already_exists_exception", e.getMessage());
+    } catch (io.vse.engine.Backups.InvalidBackupException e) {
+      response = error(422, "invalid_backup_exception", e.getMessage());
     } catch (JsonProcessingException e) {
       response = error(400, "parse_exception", e.getOriginalMessage());
     } catch (IllegalArgumentException e) {
@@ -194,7 +200,13 @@ public final class HttpApi implements AutoCloseable {
     String first = parts[0];
     // Public: liveness and the console's static files (the console sends the API key itself).
     if (first.equals("_health") || (first.equals("_cluster") && parts.length > 1)) {
-      return ok(Map.of("status", "green", "number_of_indices", engine.all().size()));
+      // Public, so counts only: index names and paths are in the authenticated /_stats.
+      int failedCount = engine.failedIndices().size();
+      boolean blocked = Boolean.TRUE.equals(engine.diskStats().get("writes_blocked"));
+      String status = failedCount > 0 ? "red" : blocked ? "yellow" : "green";
+      return new Response(failedCount > 0 ? 503 : 200, Map.of("status", status,
+          "number_of_indices", engine.all().size(), "unavailable_indices", failedCount,
+          "writes_blocked", blocked));
     }
     if (first.equals("_ui")) {
       if (parts.length == 1 && !ex.getRequestURI().getRawPath().endsWith("/")) {
@@ -228,6 +240,9 @@ public final class HttpApi implements AutoCloseable {
       security.authorize(who, Permission.MANAGE, target);
       return ok(DemoData.load(engine, target, b.path("n").asInt(5_000), b.path("dims").asInt(64),
           b.path("type").asText("hnsw"), b.path("replace").asBoolean(false)));
+    }
+    if (first.equals("_backup")) {
+      return backup(ex, who, method, parts);
     }
     if (first.equals("_cat") && parts.length > 1 && parts[1].equals("indices")) {
       security.authorize(who, Permission.READ, null);
@@ -266,7 +281,17 @@ public final class HttpApi implements AutoCloseable {
       memory.put("heap_max_bytes", heap.getMax());
       memory.put("vectors_hot_bytes", vectorBytes);
       memory.put("metadata_estimated_bytes", metadataBytes);
-      return ok(Map.of("indices", n, "node", Map.of("memory", memory)));
+      Map<String, Object> node = new java.util.LinkedHashMap<>();
+      node.put("memory", memory);
+      node.put("disk", engine.diskStats());
+      Map<String, String> failedIdx = new java.util.TreeMap<>();
+      engine.failedIndices().forEach((name, why) -> {
+        if (security.visible(who, name)) {
+          failedIdx.put(name, why);
+        }
+      });
+      node.put("unavailable_indices", failedIdx);
+      return ok(Map.of("indices", n, "node", node));
     }
     if (first.startsWith("_")) {
       return error(400, "invalid_request", "unknown endpoint [/" + first + "]");
@@ -318,6 +343,74 @@ public final class HttpApi implements AutoCloseable {
       case "_count" -> ok(Map.of("count", idx.docCount()));
       default -> error(400, "invalid_request", "unknown action [" + action + "]");
     };
+  }
+
+  /**
+   * <pre>
+   *   GET  /_backup                    list backups
+   *   PUT  /_backup/{name}             back up {"indices": [...]} (default: every index you may manage)
+   *   GET  /_backup/{name}             verify checksums and return the manifest
+   *   POST /_backup/{name}/_restore    {"index": "src", "as": "new-name"}: restore as a new index
+   * </pre>
+   * All need the manage permission (and, for indices, access to each one).
+   */
+  private Response backup(HttpExchange ex, Principal who, String method, String[] parts)
+      throws IOException {
+    security.authorize(who, Permission.MANAGE, null);
+    java.nio.file.Path root = engine.backupDir();
+    if (root == null) {
+      return error(400, "repository_missing_exception",
+          "backups are disabled: start the server with --backup-dir (VSE_BACKUP_DIR)");
+    }
+    if (parts.length == 1 && method.equals("GET")) {
+      return ok(Map.of("backups", io.vse.engine.Backups.list(root)));
+    }
+    if (parts.length < 2) {
+      return methodNotAllowed(method);
+    }
+    String name = parts[1];
+    if (parts.length == 2 && method.equals("PUT")) {
+      JsonNode b = body(ex);
+      List<String> names = new ArrayList<>();
+      if (b.has("indices")) {
+        b.get("indices").forEach(n -> names.add(n.asText()));
+      } else {
+        for (SearchIndex idx : engine.all()) {
+          if (who.mayAccess(idx.name()) && !SearchEngine.isStaging(idx.name())) {
+            names.add(idx.name());
+          }
+        }
+      }
+      for (String n : names) {
+        security.authorize(who, Permission.MANAGE, n);
+      }
+      return ok(io.vse.engine.Backups.create(engine, root, name, names, VERSION));
+    }
+    java.nio.file.Path dir = root.resolve(name).normalize();
+    if (!dir.getParent().equals(root.normalize()) || name.startsWith(".")) {
+      return error(400, "invalid_request", "invalid backup name [" + name + "]");
+    }
+    if (parts.length == 2 && method.equals("GET")) {
+      if (!java.nio.file.Files.isDirectory(dir)) {
+        return error(404, "resource_not_found_exception", "no backup [" + name + "]");
+      }
+      return ok(io.vse.engine.Backups.verify(dir));
+    }
+    if (parts.length == 3 && parts[2].equals("_restore") && method.equals("POST")) {
+      JsonNode b = body(ex);
+      String index = b.path("index").asText(null);
+      if (index == null) {
+        throw new IllegalArgumentException("[index] is required");
+      }
+      String as = b.path("as").asText(index);
+      security.authorize(who, Permission.MANAGE, as);
+      if (!java.nio.file.Files.isDirectory(dir)) {
+        return error(404, "resource_not_found_exception", "no backup [" + name + "]");
+      }
+      SearchIndex restored = io.vse.engine.Backups.restore(engine, dir, index, as);
+      return ok(Map.of("acknowledged", true, "index", as, "docs", restored.docCount()));
+    }
+    return methodNotAllowed(method);
   }
 
   /** The permission an index-level action needs. */
