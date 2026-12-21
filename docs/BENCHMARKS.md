@@ -218,6 +218,9 @@ After 32 samples, it compares the average normalized excess cosine with the expe
 cosine for random unit vectors. The average gives recent samples weight 1/128 after 128 samples.
 
 - Above 0.55, tight neighborhoods halve the scan budget in the two-hop selectivity range.
+  For filters between the reduced and original budgets, if ef is at least twice k, AUTO first
+  tries a beam of max(2 × k, floor(ef / 4)). If the kth cosine is below 0.60 or fewer than k
+  matches return, it scans the matches exactly. This avoids long walks outside a tight cluster.
 - Below 0.04, diffuse neighborhoods raise the scan budget up to tenfold. The additional
   allowance never raises it past 65,536 matches. Beyond the budget, AUTO tries four more
   layer-zero entries and up to four times the beam width, capping the increase at 1,000.

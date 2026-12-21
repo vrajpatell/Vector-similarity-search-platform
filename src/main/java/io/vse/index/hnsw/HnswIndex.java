@@ -347,6 +347,7 @@ public final class HnswIndex implements VectorIndex {
     long visitBudget = Long.MAX_VALUE;
     int matching = n;
     boolean expand = false;
+    boolean shortWalk = false;
     if (filter != null) {
       matching = filter.cardinality();
       if (matching == 0) {
@@ -354,6 +355,13 @@ public final class HnswIndex implements VectorIndex {
       }
       Shape observed = shape;
       strategy = plan(params.filterStrategy(), matching, n, ef, observed);
+      // Only shorten a two-hop walk in the band that used to be scanned exactly.
+      // A weak kth hit below triggers that original scan (e.g. a filter outside the cluster).
+      if (observed == Shape.TIGHT && params.filterStrategy() == FilterStrategy.AUTO
+          && strategy == FilterStrategy.TWO_HOP && matching <= scanBudget(ef) && k <= ef / 2) {
+        ef = Math.max(2 * k, ef / 4);
+        shortWalk = true;
+      }
       expand = observed == Shape.DIFFUSE && params.filterStrategy() == FilterStrategy.AUTO;
       if (strategy == FilterStrategy.EXACT) {
         return ExactSearch.search(q, k, maxOrd.get(), vectors::get, similarity, filter,
@@ -414,13 +422,15 @@ public final class HnswIndex implements VectorIndex {
     // results, so under AUTO a short result set falls back to a scan, like an exhausted budget.
     boolean shortOfK = filter != null && params.filterStrategy() == FilterStrategy.AUTO
         && results.size() < Math.min(k, matching);
-    if (stats.budgetExceeded || shortOfK) {
+    while (results.size() > k) {
+      results.pop();
+    }
+    // Cosine scores are (1 + cosine) / 2. Require a raw cosine of at least 0.6.
+    boolean weakMatch = shortWalk && (results.isEmpty() || results.topScore() < 0.8f);
+    if (stats.budgetExceeded || shortOfK || weakMatch) {
       TopDocs exact = ExactSearch.search(q, k, maxOrd.get(), vectors::get, similarity, filter,
           name + "->exact");
       return new TopDocs(exact.hits(), exact.visited() + stats.visited, exact.strategy());
-    }
-    while (results.size() > k) {
-      results.pop();
     }
     return new TopDocs(results.drainDescending(), stats.visited, name);
   }
@@ -430,13 +440,17 @@ public final class HnswIndex implements VectorIndex {
     return plan(requested, matching, total, ef, shape);
   }
 
+  private double scanBudget(int ef) {
+    return config.exactCostRatio() * ef * (double) config.m();
+  }
+
   private FilterStrategy plan(FilterStrategy requested, int matching, int total, int ef,
                               Shape observed) {
     if (requested != FilterStrategy.AUTO) {
       return requested;
     }
     double selectivity = matching / (double) Math.max(1, total);
-    double exactBudget = config.exactCostRatio() * ef * (double) config.m();
+    double exactBudget = scanBudget(ef);
     if (observed == Shape.TIGHT && selectivity < config.twoHopSelectivity()) {
       // Short graph walks beat a medium scan for tightly packed neighbours.
       exactBudget *= 0.5;
