@@ -75,6 +75,18 @@ class HttpApiTest {
     assertTrue(bulk.body().get("errors").asBoolean());
     assertEquals(400, bulk.body().get("items").get(2).get("index").get("status").asInt());
 
+    // An action naming another index is refused whole, not written to the path's index.
+    Resp misrouted = call("POST", "/products/_bulk", """
+        {"index": {"_index": "products", "_id": "5"}}
+        {"vector": [0, 0, 1]}
+        {"index": {"_index": "other", "_id": "6"}}
+        {"vector": [0, 0, 1]}
+        """);
+    assertEquals(400, misrouted.status());
+    assertTrue(misrouted.body().at("/error/reason").asText().contains("_index [other]"));
+    assertEquals(404, call("GET", "/products/_doc/5", null).status());
+    assertEquals(404, call("GET", "/products/_doc/6", null).status());
+
     Resp knn = call("POST", "/products/_search", """
         {"knn": {"query_vector": [1, 0.05, 0], "k": 2, "num_candidates": 10}, "profile": true}
         """);

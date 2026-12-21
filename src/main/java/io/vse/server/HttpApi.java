@@ -723,6 +723,13 @@ public final class HttpApi implements AutoCloseable {
         String type = action.fieldNames().hasNext() ? action.fieldNames().next() : "";
         JsonNode meta = action.path(type);
         String id = meta.hasNonNull("_id") ? meta.get("_id").asText() : UUID.randomUUID().toString();
+        // Elasticsearch would route an action naming another index there; writing it to this one
+        // instead would put the document somewhere the client did not ask for.
+        if (meta.hasNonNull("_index") && !meta.get("_index").asText().equals(idx.name())) {
+          throw new IllegalArgumentException("bulk line " + lineNo + ": _index ["
+              + meta.get("_index").asText() + "] does not match the request path [" + idx.name()
+              + "]; send each index its own /{index}/_bulk request");
+        }
         switch (type) {
           case "index", "create" -> {
             String src = reader.readLine();
