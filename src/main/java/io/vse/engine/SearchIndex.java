@@ -240,6 +240,10 @@ public final class SearchIndex implements Closeable {
 
   private void recover() throws IOException {
     long t0 = System.nanoTime();
+    if (SnapshotStore.removeInterrupted(dir.resolve(SNAPSHOT_FILE))) {
+      LOG.log(System.Logger.Level.WARNING, "index [{0}]: removed a snapshot that was interrupted "
+          + "before it replaced the previous one; recovering from that snapshot and the log", name);
+    }
     List<Document> snapshot = SnapshotStore.read(dir.resolve(SNAPSHOT_FILE));
     State s = state;
     snapshot.parallelStream().forEach(d -> s.apply(d, SNAPSHOT_SEQ)); // ids are unique here
@@ -269,8 +273,33 @@ public final class SearchIndex implements Closeable {
   // Writes
   // ---------------------------------------------------------------------------------------------
 
+  /**
+   * Set by the engine: returns why new documents cannot be accepted (e.g. the disk is nearly
+   * full), or null. Deletes are still accepted, as they free space after the next flush.
+   */
+  private volatile java.util.function.Supplier<String> writeBlock = () -> null;
+
+  void setWriteBlock(java.util.function.Supplier<String> block) {
+    this.writeBlock = block;
+  }
+
+  private void checkWritable() {
+    String reason = writeBlock.get();
+    if (reason != null) {
+      throw new WritesBlockedException("index [" + name + "] is not accepting documents: " + reason);
+    }
+  }
+
+  /** New documents are refused for an operational reason; the client may retry later. */
+  public static final class WritesBlockedException extends RuntimeException {
+    public WritesBlockedException(String message) {
+      super(message);
+    }
+  }
+
   public void index(Document doc) {
     validate(doc);
+    checkWritable();
     lock.readLock().lock();
     try {
       ensureOpen();
@@ -307,6 +336,9 @@ public final class SearchIndex implements Closeable {
    * @return per-op error message, or null for success, in request order
    */
   public List<String> bulk(List<BulkOp> ops) {
+    if (ops.stream().anyMatch(op -> op instanceof BulkOp.Index)) {
+      checkWritable();
+    }
     String[] errors = new String[ops.size()];
     List<Integer> valid = new ArrayList<>(ops.size());
     for (int i = 0; i < ops.size(); i++) {
@@ -667,6 +699,21 @@ public final class SearchIndex implements Closeable {
       if (dir != null) {
         flushLocked();
       }
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /**
+   * The live documents at one instant, for backups: collected under the write lock, so no write
+   * is half-applied, then released before any I/O. Documents are immutable, so the list stays
+   * consistent while the caller writes it out.
+   */
+  List<Document> pointInTimeDocs() {
+    lock.writeLock().lock();
+    try {
+      ensureOpen();
+      return state.liveDocs();
     } finally {
       lock.writeLock().unlock();
     }

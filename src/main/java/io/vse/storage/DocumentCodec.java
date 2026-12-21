@@ -66,18 +66,37 @@ public final class DocumentCodec {
     out.write(fields);
   }
 
+  /** Largest vector the engine accepts (see {@code IndexSettings}). */
+  static final int MAX_DIMS = 4096;
+
+  /** Thrown when encoded bytes cannot be a document: lengths out of range, truncated data. */
+  public static final class MalformedDocumentException extends IOException {
+    MalformedDocumentException(String message) {
+      super(message);
+    }
+  }
+
   public static Document decode(byte[] data) {
     try {
-      return read(new DataInputStream(new ByteArrayInputStream(data)));
+      return read(new DataInputStream(new ByteArrayInputStream(data)), data.length);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
   }
 
-  public static Document read(DataInputStream in) throws IOException {
+  /**
+   * Reads one document, trusting no length field: each is checked against {@code maxBytes}, an
+   * upper bound on the bytes left in the record or file, before anything is allocated. A corrupt
+   * length therefore fails fast instead of allocating gigabytes.
+   */
+  public static Document read(DataInputStream in, long maxBytes) throws IOException {
     String id = in.readUTF();
     int dims = in.readInt();
     float[] vector = null;
+    if (dims < -1 || dims > MAX_DIMS || 4L * dims > maxBytes) {
+      throw new MalformedDocumentException("document [" + id + "]: vector length " + dims
+          + " out of range");
+    }
     if (dims >= 0) {
       vector = new float[dims];
       for (int i = 0; i < dims; i++) {
@@ -86,11 +105,27 @@ public final class DocumentCodec {
     }
     int textLen = in.readInt();
     String text = null;
+    if (textLen < -1 || textLen > maxBytes) {
+      throw new MalformedDocumentException("document [" + id + "]: text length " + textLen
+          + " out of range");
+    }
     if (textLen >= 0) {
-      text = new String(in.readNBytes(textLen), StandardCharsets.UTF_8);
+      text = new String(readExactly(in, textLen), StandardCharsets.UTF_8);
     }
     int fieldsLen = in.readInt();
-    Map<String, Object> fields = JSON.readValue(in.readNBytes(fieldsLen), MAP);
+    if (fieldsLen < 0 || fieldsLen > maxBytes) {
+      throw new MalformedDocumentException("document [" + id + "]: fields length " + fieldsLen
+          + " out of range");
+    }
+    Map<String, Object> fields = JSON.readValue(readExactly(in, fieldsLen), MAP);
     return new Document(id, vector, text, fields);
+  }
+
+  private static byte[] readExactly(DataInputStream in, int n) throws IOException {
+    byte[] b = in.readNBytes(n);
+    if (b.length != n) {
+      throw new java.io.EOFException("expected " + n + " bytes, found " + b.length);
+    }
+    return b;
   }
 }
