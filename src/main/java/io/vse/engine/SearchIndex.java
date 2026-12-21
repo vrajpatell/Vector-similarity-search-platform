@@ -93,6 +93,10 @@ public final class SearchIndex implements Closeable {
   private final LongAdder deleteOps = new LongAdder();
   private final LongAdder searchOps = new LongAdder();
   private final LongAdder searchMicros = new LongAdder();
+  private final LongAdder snapshots = new LongAdder();
+  private final LongAdder snapshotFailures = new LongAdder();
+  private volatile long lastSnapshotMillis = -1;
+  private volatile long lastSnapshotAt;
 
   /**
    * What an id currently maps to: a live ordinal, or ({@code ord == DELETED}) a tombstone. In both
@@ -671,8 +675,16 @@ public final class SearchIndex implements Closeable {
   private void flushLocked() throws IOException {
     long t0 = System.nanoTime();
     List<Document> live = state.liveDocs();
-    SnapshotStore.write(dir.resolve(SNAPSHOT_FILE), live);
-    wal.truncate();
+    try {
+      SnapshotStore.write(dir.resolve(SNAPSHOT_FILE), live);
+      wal.truncate();
+    } catch (IOException | RuntimeException e) {
+      snapshotFailures.increment();
+      throw e;
+    }
+    snapshots.increment();
+    lastSnapshotMillis = (System.nanoTime() - t0) / 1_000_000;
+    lastSnapshotAt = System.currentTimeMillis();
     // The write lock is held, so no write is in flight: every future write has a larger sequence
     // number than any tombstone could guard against, and the tombstones can go.
     state.ids.values().removeIf(slot -> !slot.live());
@@ -759,6 +771,20 @@ public final class SearchIndex implements Closeable {
     if (wal != null) {
       m.put("translog", Map.of("size_bytes", wal.sizeInBytes(), "fsyncs", wal.fsyncCount(),
           "durability", settings.durability().name().toLowerCase()));
+      long size = 0;
+      try {
+        Path snap = dir.resolve(SNAPSHOT_FILE);
+        size = Files.exists(snap) ? Files.size(snap) : 0;
+      } catch (IOException e) {
+        size = -1;
+      }
+      Map<String, Object> snap = new LinkedHashMap<>();
+      snap.put("count", snapshots.sum());
+      snap.put("failures", snapshotFailures.sum());
+      snap.put("last_duration_ms", lastSnapshotMillis);
+      snap.put("last_success_epoch_ms", lastSnapshotAt);
+      snap.put("size_bytes", size);
+      m.put("snapshot", snap);
     }
     return m;
   }

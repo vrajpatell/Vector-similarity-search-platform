@@ -101,6 +101,10 @@ public final class HttpApi implements AutoCloseable {
   private final RateLimiter expensiveRate;
   private final MemoryGuard memory;
   private volatile boolean trustForwardedFor;
+  private final Metrics metrics = new Metrics();
+  private volatile boolean draining;
+  private volatile boolean accessLog;
+  private static final System.Logger ACCESS = System.getLogger(Logging.ACCESS_LOGGER);
 
   /** An unauthenticated API: for tests, embedding and loopback-only servers. */
   public HttpApi(SearchEngine engine, String host, int port) throws IOException {
@@ -147,8 +151,29 @@ public final class HttpApi implements AutoCloseable {
     memory.setProbe(probe);
   }
 
+  /** Writes one log line per request to {@link Logging#ACCESS_LOGGER}. Off by default. */
+  public void accessLog(boolean on) {
+    this.accessLog = on;
+  }
+
   public void start() {
     server.start();
+  }
+
+  /** Readiness turns 503 from now on; requests are still served. */
+  void beginDrain() {
+    draining = true;
+  }
+
+  /**
+   * Stops accepting new work: readiness turns 503 so a load balancer drains this node, requests
+   * in flight finish (up to {@code graceSeconds}), then the server stops.
+   */
+  public void close(int graceSeconds) {
+    beginDrain();
+    server.stop(Math.max(0, graceSeconds));
+    executor.shutdown();
+    benchmarks.close();
   }
 
   public int port() {
@@ -157,6 +182,7 @@ public final class HttpApi implements AutoCloseable {
 
   @Override
   public void close() {
+    draining = true;
     server.stop(0);
     executor.shutdown();
     benchmarks.close();
@@ -174,6 +200,45 @@ public final class HttpApi implements AutoCloseable {
 
   private void handle(HttpExchange ex) throws IOException {
     long t0 = System.nanoTime();
+    String requestId = Logging.requestId(ex.getRequestHeaders().getFirst("X-Request-Id"));
+    Logging.setRequestId(requestId);
+    ex.getResponseHeaders().set("X-Request-Id", requestId);
+    Response response = null;
+    try {
+      response = respond(ex, requestId, t0);
+    } finally {
+      long took = System.nanoTime() - t0;
+      int status = response == null ? 500 : response.status();
+      String path = ex.getRequestURI().getRawPath();
+      Metrics.Route route = Metrics.classify(ex.getRequestMethod(), pathParts(path));
+      metrics.record(route, status, errorType(response), took);
+      if (accessLog) {
+        // The path only: query strings and headers are never logged.
+        Map<String, Object> f = new java.util.LinkedHashMap<>();
+        f.put("method", ex.getRequestMethod());
+        f.put("path", path);
+        f.put("route", route.label());
+        f.put("status", status);
+        f.put("took_ms", Math.round(took / 1e4) / 100.0);
+        ACCESS.log(System.Logger.Level.INFO, "request {0}", f);
+      }
+      Logging.setRequestId(null);
+    }
+  }
+
+  private static String errorType(Response r) {
+    if (r != null && r.body() instanceof Map<?, ?> m && m.get("error") instanceof Map<?, ?> e
+        && e.get("type") instanceof String t) {
+      return t;
+    }
+    return null;
+  }
+
+  private static String[] pathParts(String rawPath) {
+    return Arrays.stream(rawPath.split("/")).filter(p -> !p.isEmpty()).toArray(String[]::new);
+  }
+
+  private Response respond(HttpExchange ex, String requestId, long t0) throws IOException {
     Response response;
     try {
       response = route(ex);
@@ -209,8 +274,10 @@ public final class HttpApi implements AutoCloseable {
     } catch (IllegalStateException e) {
       response = error(409, "illegal_state_exception", e.getMessage());
     } catch (Exception e) {
-      LOG.log(System.Logger.Level.ERROR, "unhandled error for " + ex.getRequestURI(), e);
-      response = error(500, "internal_server_error", String.valueOf(e));
+      LOG.log(System.Logger.Level.ERROR, "unhandled error for " + ex.getRequestMethod() + " "
+          + ex.getRequestURI().getRawPath() + " (request " + requestId + ")", e);
+      // Details stay in the server log; the client gets the id to find them.
+      response = error(500, "internal_server_error", "internal error; request_id " + requestId);
     }
     byte[] bytes;
     if (response.body() instanceof Raw raw) {
@@ -233,6 +300,7 @@ public final class HttpApi implements AutoCloseable {
       }
     }
     ex.close();
+    return response;
   }
 
   private Response route(HttpExchange ex) throws IOException {
@@ -251,6 +319,22 @@ public final class HttpApi implements AutoCloseable {
           "tagline", "You Know, for Vectors"));
     }
     String first = parts[0];
+    if (first.equals("_health") && parts.length == 2 && parts[1].equals("live")) {
+      // Liveness: the process is serving HTTP. Restart only if this stops answering.
+      return ok(Map.of("status", "live"));
+    }
+    if (first.equals("_health") && parts.length == 2 && parts[1].equals("ready")) {
+      // Readiness: send traffic here. Not while draining or while an index failed to open.
+      int failedCount = engine.failedIndices().size();
+      boolean blocked = Boolean.TRUE.equals(engine.diskStats().get("writes_blocked"));
+      boolean ready = !draining && failedCount == 0;
+      Map<String, Object> body = new java.util.LinkedHashMap<>();
+      body.put("status", ready ? "ready" : "not_ready");
+      body.put("draining", draining);
+      body.put("unavailable_indices", failedCount);
+      body.put("writes_blocked", blocked);
+      return new Response(ready ? 200 : 503, body);
+    }
     // Public: liveness and the console's static files (the console sends the API key itself).
     if (first.equals("_health") || (first.equals("_cluster") && parts.length > 1)) {
       // Public, so counts only: index names and paths are in the authenticated /_stats.
@@ -329,6 +413,15 @@ public final class HttpApi implements AutoCloseable {
         n.put("dims", idx.settings().dims());
       }
       return ok(arr);
+    }
+    if (first.equals("_metrics") && parts.length == 1 && method.equals("GET")) {
+      security.authorize(who, Permission.READ, null);
+      List<SearchIndex> visible = engine.snapshot().entrySet().stream()
+          .filter(e -> security.visible(who, e.getKey())).map(Map.Entry::getValue).toList();
+      String text = metrics.render(visible, engine.diskStats(), engine.failedIndices().size(),
+          draining);
+      return new Response(200, new Raw(text.getBytes(StandardCharsets.UTF_8),
+          "text/plain; version=0.0.4; charset=utf-8"));
     }
     if (first.equals("_stats")) {
       security.authorize(who, Permission.READ, null);

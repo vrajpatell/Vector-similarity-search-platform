@@ -14,6 +14,8 @@ import java.nio.file.Path;
  *                            [--backup-dir ./backups] [--disk-min-free-mb 512]
  *                            [--limits default|demo] [--max-body-mb 200] [--bench-timeout-s 900]
  *                            [--request-timeout-s 300] [--trust-forwarded-for false]
+ *                            [--log-format text|json] [--access-log false]
+ *                            [--shutdown-grace-s 10]
  * </pre>
  *
  * Every option can also be supplied as an environment variable: VSE_HOST, VSE_PORT, VSE_DATA,
@@ -29,6 +31,12 @@ public final class Main {
   private Main() {}
 
   public static void main(String[] args) throws Exception {
+    try {
+      Logging.configure(option(args, "--log-format", "VSE_LOG_FORMAT", "text"));
+    } catch (IllegalArgumentException e) {
+      System.err.println("refusing to start: " + e.getMessage());
+      System.exit(2);
+    }
     String host = option(args, "--host", "VSE_HOST", "127.0.0.1");
     int port = Integer.parseInt(option(args, "--port", "VSE_PORT", "9400"));
     Path data = Path.of(option(args, "--data", "VSE_DATA", "./data"));
@@ -72,9 +80,12 @@ public final class Main {
     HttpApi api = new HttpApi(engine, host, port, security, limits);
     api.trustForwardedFor(Boolean.parseBoolean(
         option(args, "--trust-forwarded-for", "VSE_TRUST_FORWARDED_FOR", "false")));
+    api.accessLog(Boolean.parseBoolean(option(args, "--access-log", "VSE_ACCESS_LOG", "false")));
+    int grace = Integer.parseInt(option(args, "--shutdown-grace-s", "VSE_SHUTDOWN_GRACE_S", "10"));
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-      System.out.println("shutting down: flushing indices...");
-      api.close();
+      System.out.println("shutting down: draining requests (up to " + grace + " s), then "
+          + "flushing indices...");
+      api.close(grace);
       try {
         engine.close();
       } catch (Exception e) {
