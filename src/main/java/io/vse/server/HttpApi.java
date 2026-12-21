@@ -427,7 +427,7 @@ public final class HttpApi implements AutoCloseable {
     resp.put("took_micros", r.tookMicros());
     resp.put("timed_out", false);
     ObjectNode hits = resp.putObject("hits");
-    hits.putObject("total").put("value", r.hits().size()).put("relation", "eq");
+    hits.putObject("total").put("value", r.totalHits()).put("relation", "eq");
     if (r.hits().isEmpty()) {
       hits.putNull("max_score");
     } else {

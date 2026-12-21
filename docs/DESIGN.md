@@ -135,7 +135,13 @@ rejected nodes (cost blows up), and at extreme selectivity the matching subgraph
 | `exact` | scan only the matching docs | very selective filters (≲1%) or `matches ≤ ef` |
 
 `AUTO` chooses from the filter's cardinality, which is known exactly because filters are
-materialized bitsets. It also enforces a **visit budget**: if traversal has scored as many
+materialized bitsets. The choice of exact is **cost based**: what matters is how many documents
+match, not what fraction of the index they are. A graph search scores roughly `ef × m` vectors,
+and each graph visit costs about 3–4× a sequentially scanned vector (random memory access, the
+visited set, the candidate queue). So `AUTO` scans whenever the filter matches at most
+`exact_cost_ratio × ef × m` documents (default ratio 4, so 6,400 matches at `ef=100, m=16`), and
+also below `exact_selectivity` (1%). Otherwise selectivity picks between the graph strategies:
+two-hop below `two_hop_selectivity` (30%), filtered traversal above. It also enforces a **visit budget**: if traversal has scored as many
 vectors as an exact scan of the filter would, it abandons the graph and finishes exactly. That
 caps worst-case latency at "exact search over the matches", independent of how badly the graph
 and the predicate correlate. Under `AUTO` it also falls back to exact when traversal returns
@@ -150,14 +156,24 @@ collapses to 0.43 recall and `filtered_traversal` scores 85% of the corpus, whil
 exact and gets 1.0 recall at ~67k QPS. The planner exists because no single strategy wins
 everywhere.
 
-The thresholds (`exact_selectivity`, `two_hop_selectivity`) are index settings. A natural
-follow-up is to learn them online from the `profile` output (scored vectors vs. recall).
+The cost rule replaced a purely selectivity-based one, which sent a 20% filter on a 5k index
+(1,000 matches) through two-hop traversal at 11K QPS when scanning the 1,000 matches ran at 92K.
+Across 5k, 20k and 100k vector runs (`docs/BENCHMARKS.md`), `AUTO` now lands on the fastest
+strategy or within noise of it in all twelve size/selectivity combinations measured.
+
+The thresholds (`exact_selectivity`, `two_hop_selectivity`, `exact_cost_ratio`) are index
+settings. A natural follow-up is to calibrate `exact_cost_ratio` online from the `profile` output
+(vectors scored and time per strategy) instead of a constant.
 
 ## 4. Text and hybrid search
 
 `Bm25Index` is an inverted index (term → parallel `int[]` doc/freq postings) scored with Okapi BM25
 (k1=1.2, b=0.75, Lucene's IDF). The analyzer does Unicode tokenization, lowercasing, stop words and
-an S-stemmer.
+an S-stemmer. Deleted and replaced documents stay in the postings until a force merge, but they
+leave the scoring statistics immediately: document count, average length and each term's document
+frequency are kept over live documents only, so churn does not skew ranking. (Lucene counts
+deleted documents until segments merge; this index can afford exact statistics because it is a
+single in-memory structure.)
 
 Hybrid requests run both retrievers under the same filter bitset and fuse with:
 - **RRF** (default): `Σ 1/(c + rank)`. Rank-based, so it needs no score calibration. This is what
@@ -177,6 +193,20 @@ During an in-flight update both ordinals can briefly be live, so result material
 de-duplicates by id. Visibility is near-real-time: a document is searchable once `index()`
 returns, with no refresh interval.
 
+**Ordering concurrent writes to one id.** Writes run concurrently, and each one is two steps:
+append to the WAL, then apply in memory. Without coordination, two writes to the same id can be
+logged in one order and applied in the other, so readers see one version and a restart recovers
+another. Every write therefore takes a **sequence number** from the WAL, assigned inside the
+log's append lock so that sequence order is log order. Each id remembers the sequence number of
+the write that last changed it, and a write only takes effect if its number is larger. A stale
+update still gets an ordinal (allocated before the comparison) but is tombstoned at once; a
+stale delete is a no-op. Deletes leave a small tombstone entry so that an older update arriving
+late cannot resurrect the document. Flush and force merge drop those entries, because they hold
+the write lock and no write can be in flight. This is the same idea as Elasticsearch's per-document
+`_seq_no`. `SearchIndexTest.aStalledEarlierWriteCannotOverwriteALaterOne` uses a test hook to
+stall a writer between the two steps; it fails on the previous code and passes now. The same
+mechanism lets `_bulk` apply every operation in parallel even when one id appears several times.
+
 ## 6. Durability
 
 ### 6.1 Write-ahead log
@@ -190,8 +220,19 @@ for vectors, about 3× smaller and much faster to parse than JSON arrays).
   with one fsync.
 - `durability: async` fsyncs every second (bounded data loss window, higher throughput). This
   mirrors Elasticsearch's translog settings.
-- On replay, the first truncated or checksum-failing record marks a torn tail from a crash. It is
-  logged, the file is truncated back to the last good record, and recovery continues.
+- On replay, a damaged **tail** (the last record is cut short or fails its checksum, as when the
+  process dies mid-write) is logged and truncated, and recovery continues; under `request`
+  durability those writes were never acknowledged.
+- A damaged record **followed by intact records** is corruption of acknowledged data, and
+  truncating there would silently drop every later write. Replay scans past the damage for an
+  intact record (length, bounds and CRC32C all valid). If it finds one, it refuses to open the
+  index with `CorruptedLogException`, leaving the file untouched and naming the offset. An
+  operator can restore from a backup, or start with `-Dvse.wal.truncateCorrupted=true` to accept
+  the loss explicitly. The scan covers at most 64 MiB; a longer tail with nothing intact in it is
+  also treated as corruption, since a single torn write is never that long. One false alarm is
+  possible: if the OS persisted a later page of an unsynced batch before an earlier one, a crash
+  can look like mid-log corruption. Those writes were not acknowledged, so the opt-in flag is
+  safe in that case.
 
 ### 6.2 Snapshots
 `_flush` (and a background task when the WAL exceeds `--flush-threshold-mb`) writes all live
@@ -212,7 +253,9 @@ disk.
 Elasticsearch-compatible where it matters for muscle memory: `PUT /{index}`, `_doc`, `_bulk`
 (NDJSON), `_search` with `knn` (`query_vector`, `k`, `num_candidates`, `filter`), `query.match`,
 `rank.rrf`, ES-shaped errors (`{"error": {"type", "reason"}, "status"}`), plus `profile: true`
-returning the chosen ANN strategy and vectors scored. The same server hosts the web console
+returning the chosen ANN strategy and vectors scored. `hits.total` counts documents that
+matched (every live document containing a query term, after filters; for kNN the `k` neighbours
+found, as Elasticsearch reports; for hybrid the union), not the number returned. The same server hosts the web console
 (`/_ui/`), benchmark jobs (`/_bench`, run one at a time on a background thread with server-side
 size limits) and the HNSW explorer (`/_viz/hnsw/*`, which records a `SearchTrace` callback of
 every node scored or passed through). HTTP uses the JDK server with **one virtual
@@ -221,7 +264,7 @@ pool.
 
 ## 8. Testing and evaluation
 
-- 65 unit/integration tests: numerical kernels against naive implementations, recall floors per
+- 73 unit/integration tests: numerical kernels against naive implementations, recall floors per
   similarity and index type, concurrency (parallel build + interleaved search, parallel
   writers/readers), crash recovery (WAL replay, torn tails, corrupted bytes, snapshot CRC), and the
   HTTP API end to end.

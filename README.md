@@ -21,12 +21,12 @@ recall@10 vs Elasticsearch 8.17 (same data, m=16, ef_construction=100, num_candi
 | **ANN algorithms** | HNSW with the diversity heuristic; IVF with parallel k-means++; exact (flat) search with parallel scan |
 | **Concurrency** | HNSW inserts run in parallel, with a per-adjacency-list monitor and never two locks held, so deadlock is impossible by construction. Indexing and search share a read lock; lock-free bitsets; one virtual thread per HTTP request |
 | **Quantization** | int8 scalar (asymmetric scoring) and product quantization (ADC lookup tables), both on **residuals**, with exact rescoring of an oversampled shortlist |
-| **Filtered ANN** | `filtered_traversal` (Lucene-style), `two_hop` (ACORN-1), `exact`, and an `auto` planner driven by filter cardinality, with a visit budget that caps worst-case latency |
+| **Filtered ANN** | `filtered_traversal` (Lucene-style), `two_hop` (ACORN-1), `exact`, and a cost-based `auto` planner (scan when the matches are cheaper to scan than to traverse), with a visit budget that caps worst-case latency |
 | **Hybrid search** | BM25 inverted index plus reciprocal rank fusion or linear fusion, under the same filter |
-| **Storage** | Binary WAL (CRC32C framing, torn-tail truncation, group-commit fsync, `request`/`async` durability), atomic snapshots, parallel recovery, force merge to expunge deletes |
+| **Storage** | Binary WAL (CRC32C framing, group-commit fsync, `request`/`async` durability, per-write sequence numbers so concurrent writes recover exactly as readers saw them, torn tails truncated but mid-log corruption refused), atomic snapshots, parallel recovery, force merge to expunge deletes |
 | **API** | `PUT /{index}`, `_doc`, `_bulk` (NDJSON), `_search` with `knn` / `query.match` / `filter` / `rank.rrf`, `_flush`, `_forcemerge`, `_stats`, ES-shaped errors, `profile: true` |
 | **Web console** | Built-in UI at `/_ui/`: a search playground, a benchmark lab that runs recall/QPS/memory sweeps on the server and charts them live, and an HNSW explorer that animates a real traversal on a 2-D graph |
-| **Evidence** | 65 tests (recall floors, concurrency, crash recovery, HTTP end to end), a benchmark harness, and a side-by-side comparison with real Elasticsearch |
+| **Evidence** | 73 tests (recall floors, concurrency, crash recovery, HTTP end to end), a benchmark harness, and a side-by-side comparison with real Elasticsearch |
 
 ## Quick start
 

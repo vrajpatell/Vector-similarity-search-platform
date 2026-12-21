@@ -9,11 +9,23 @@ package io.vse.index.hnsw;
  *     exactly by {@link io.vse.core.FilterStrategy#AUTO}
  * @param twoHopSelectivity filters matching less than this fraction (but above
  *     {@code exactSelectivity}) use 2-hop (ACORN-1 style) traversal under AUTO
+ * @param exactCostRatio AUTO also answers exactly whenever the filter matches at most
+ *     {@code exactCostRatio * ef * m} documents. A graph search scores roughly {@code ef * m}
+ *     vectors, and each of those costs several sequential-scan steps (random memory access, the
+ *     visited set, the candidate queue), so scanning a few times more vectors is still cheaper.
+ *     Calibrated at 4 on 5k, 20k and 100k vector runs, where the measured cost of a graph visit
+ *     was 3–4x a scanned vector; 0 disables the rule.
  */
 public record HnswConfig(int m, int efConstruction, double exactSelectivity,
-                         double twoHopSelectivity) {
+                         double twoHopSelectivity, double exactCostRatio) {
 
-  public static final HnswConfig DEFAULT = new HnswConfig(16, 100, 0.01, 0.30);
+  public static final HnswConfig DEFAULT = new HnswConfig(16, 100, 0.01, 0.30, 4.0);
+
+  public HnswConfig(int m, int efConstruction, double exactSelectivity, double twoHopSelectivity) {
+    this(m, efConstruction, exactSelectivity, twoHopSelectivity, DEFAULT_EXACT_COST_RATIO);
+  }
+
+  private static final double DEFAULT_EXACT_COST_RATIO = 4.0;
 
   public HnswConfig {
     if (m < 2 || m > 512) {
@@ -25,9 +37,13 @@ public record HnswConfig(int m, int efConstruction, double exactSelectivity,
     if (exactSelectivity < 0 || twoHopSelectivity < exactSelectivity || twoHopSelectivity > 1) {
       throw new IllegalArgumentException("need 0 <= exactSelectivity <= twoHopSelectivity <= 1");
     }
+    if (exactCostRatio < 0 || Double.isNaN(exactCostRatio)) {
+      throw new IllegalArgumentException("exact_cost_ratio must be >= 0");
+    }
   }
 
   public static HnswConfig of(int m, int efConstruction) {
-    return new HnswConfig(m, efConstruction, DEFAULT.exactSelectivity, DEFAULT.twoHopSelectivity);
+    return new HnswConfig(m, efConstruction, DEFAULT.exactSelectivity, DEFAULT.twoHopSelectivity,
+        DEFAULT.exactCostRatio);
   }
 }

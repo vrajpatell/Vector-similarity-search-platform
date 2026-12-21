@@ -160,23 +160,34 @@ class HnswIndexTest {
   }
 
   @Test
-  void autoPlannerPicksStrategyFromSelectivity() {
-    HnswIndex idx = new HnswIndex(4, VectorSimilarity.COSINE, HnswConfig.DEFAULT);
+  void autoPlannerScansSmallFiltersAndTraversesLargeOnes() {
+    HnswIndex idx = new HnswIndex(4, VectorSimilarity.COSINE, HnswConfig.DEFAULT); // m=16, ratio 4
+    int ef = 100; // exact budget = 4 * 100 * 16 = 6,400 matches
+    // the review's case: 20% of a 5k index is 1,000 documents, cheaper to scan than to traverse
+    assertEquals(FilterStrategy.EXACT, idx.plan(FilterStrategy.AUTO, 1_000, 5_000, ef));
+    assertEquals(FilterStrategy.EXACT, idx.plan(FilterStrategy.AUTO, 4_000, 20_000, ef));
+    assertEquals(FilterStrategy.EXACT, idx.plan(FilterStrategy.AUTO, 5_000, 100_000, ef));
+    // the same 20% of 100k is 20,000 documents: the graph wins; below 30% two-hop is used
+    assertEquals(FilterStrategy.TWO_HOP, idx.plan(FilterStrategy.AUTO, 20_000, 100_000, ef));
+    assertEquals(FilterStrategy.FILTERED_TRAVERSAL, idx.plan(FilterStrategy.AUTO, 50_000, 100_000, ef));
+    assertEquals(FilterStrategy.FILTERED_TRAVERSAL, idx.plan(FilterStrategy.AUTO, 10_000, 20_000, ef));
+    // tiny selectivity is exact regardless of the budget; forced strategies are never re-planned
+    assertEquals(FilterStrategy.EXACT, idx.plan(FilterStrategy.AUTO, 9_000, 1_000_000, ef));
+    assertEquals(FilterStrategy.TWO_HOP, idx.plan(FilterStrategy.TWO_HOP, 10, 5_000, ef));
+    // ratio 0 restores the purely selectivity-based planner
+    HnswIndex legacy = new HnswIndex(4, VectorSimilarity.COSINE,
+        new HnswConfig(16, 100, 0.01, 0.30, 0));
+    assertEquals(FilterStrategy.TWO_HOP, legacy.plan(FilterStrategy.AUTO, 1_000, 5_000, ef));
+
+    // and end to end: a 20% filter on a small index runs as an exact scan
     float[] v = {1, 2, 3, 4};
     for (int i = 0; i < 2_000; i++) {
       v[i % 4] += 0.01f;
       idx.add(i, v);
     }
-    BitSet tiny = new BitSet();
-    tiny.set(0, 10);
     BitSet mid = new BitSet();
     mid.set(0, 400);
-    BitSet wide = new BitSet();
-    wide.set(0, 1_500);
-    SearchParams p = SearchParams.defaults(5);
-    assertTrue(idx.search(v, 5, p, tiny).strategy().startsWith("exact"));
-    assertTrue(idx.search(v, 5, p, mid).strategy().contains("two_hop"));
-    assertTrue(idx.search(v, 5, p, wide).strategy().contains("filtered_traversal"));
+    assertTrue(idx.search(v, 5, SearchParams.defaults(5), mid).strategy().startsWith("exact"));
   }
 
   @Test

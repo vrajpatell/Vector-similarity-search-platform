@@ -13,6 +13,10 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 /**
  * An in-memory inverted index scored with Okapi BM25 (the default similarity of Lucene and
  * Elasticsearch). Postings are parallel primitive arrays (doc ordinal, term frequency) per term.
+ *
+ * <p>Removed documents stay in the postings (a force merge rebuilds the index without them) but
+ * leave the scoring statistics at once: document count, average length and each term's document
+ * frequency count only live documents, so deleting or updating documents does not skew ranking.
  */
 public final class Bm25Index {
 
@@ -25,11 +29,16 @@ public final class Bm25Index {
   private int maxOrd;
   private int docCount;
   private long totalLength;
+  private final BitSet removed = new BitSet();
+
+  /** Search results plus every live document that matched at least one term. */
+  public record Result(List<ScoredDoc> hits, BitSet matches) {}
 
   private static final class Postings {
     int[] docs = new int[4];
     int[] freqs = new int[4];
     int size;
+    int live; // document frequency over live documents
 
     void add(int doc, int freq) {
       if (size == docs.length) {
@@ -39,6 +48,7 @@ public final class Bm25Index {
       docs[size] = doc;
       freqs[size] = freq;
       size++;
+      live++;
     }
   }
 
@@ -78,19 +88,52 @@ public final class Bm25Index {
   }
 
   /**
+   * Removes a document from the scoring statistics. {@code text} must be the text it was added
+   * with. Removing an ordinal twice, or one that was never added, is a no-op.
+   */
+  public void remove(int ord, String text) {
+    if (text == null) {
+      return;
+    }
+    LinkedHashSet<String> terms = new LinkedHashSet<>(analyzer.analyze(text));
+    lock.writeLock().lock();
+    try {
+      if (ord >= maxOrd || docLengths[ord] == 0 || removed.get(ord)) {
+        return;
+      }
+      removed.set(ord);
+      docCount--;
+      totalLength -= docLengths[ord];
+      for (String t : terms) {
+        Postings p = postings.get(t);
+        if (p != null) {
+          p.live--;
+        }
+      }
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /**
    * Scores documents containing any query term (OR semantics).
    *
    * @param filter if non-null only ordinals whose bit is set are returned
    */
   public List<ScoredDoc> search(String query, int k, BitSet filter) {
+    return searchWithMatches(query, k, filter).hits();
+  }
+
+  /** Like {@link #search} but also returns the set of all matching documents. */
+  public Result searchWithMatches(String query, int k, BitSet filter) {
     LinkedHashSet<String> terms = new LinkedHashSet<>(analyzer.analyze(query));
     if (terms.isEmpty() || k <= 0) {
-      return List.of();
+      return new Result(List.of(), new BitSet());
     }
     lock.readLock().lock();
     try {
       if (docCount == 0) {
-        return List.of();
+        return new Result(List.of(), new BitSet());
       }
       float avgdl = totalLength / (float) docCount;
       float[] scores = new float[maxOrd];
@@ -100,10 +143,10 @@ public final class Bm25Index {
         if (p == null) {
           continue;
         }
-        double idf = Math.log(1 + (docCount - p.size + 0.5) / (p.size + 0.5));
+        double idf = Math.log(1 + (docCount - p.live + 0.5) / (p.live + 0.5));
         for (int i = 0; i < p.size; i++) {
           int doc = p.docs[i];
-          if (filter != null && !filter.get(doc)) {
+          if ((filter != null && !filter.get(doc)) || removed.get(doc)) {
             continue;
           }
           float tf = p.freqs[i];
@@ -116,7 +159,7 @@ public final class Bm25Index {
       for (int d = touched.nextSetBit(0); d >= 0; d = touched.nextSetBit(d + 1)) {
         top.insertWithOverflow(d, scores[d], k);
       }
-      return top.drainDescending();
+      return new Result(top.drainDescending(), touched);
     } finally {
       lock.readLock().unlock();
     }

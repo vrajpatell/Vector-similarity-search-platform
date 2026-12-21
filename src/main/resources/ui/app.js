@@ -128,8 +128,8 @@ async function loadIndices() {
   const [cat, stats] = await Promise.all([api("GET", "/_cat/indices"), api("GET", "/_stats")]);
   indices = cat.map((c) => ({
     index: c.index, type: c.type, dims: c.dims, docs: c["docs.count"],
-    hotBytes: stats.indices?.[c.index]?.hot_bytes ?? 0,
-    description: stats.indices?.[c.index]?.description ?? "",
+    hotBytes: stats.indices?.[c.index]?.vectors?.hot_bytes ?? 0,
+    description: stats.indices?.[c.index]?.vectors?.index ?? "",
   })).sort((a, b) => a.index.localeCompare(b.index));
   renderIndices();
   fillIndexSelect();
