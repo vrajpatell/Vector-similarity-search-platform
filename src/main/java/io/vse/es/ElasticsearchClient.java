@@ -29,9 +29,27 @@ public final class ElasticsearchClient {
   private final String authHeader;
 
   public ElasticsearchClient(String baseUrl, String apiKey) {
+    this(baseUrl, apiKey == null || apiKey.isBlank() ? null : "ApiKey " + apiKey, true);
+  }
+
+  private ElasticsearchClient(String baseUrl, String authHeader, boolean unused) {
     this.base = URI.create(baseUrl.endsWith("/") ? baseUrl : baseUrl + "/");
     this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
-    this.authHeader = apiKey == null || apiKey.isBlank() ? null : "ApiKey " + apiKey;
+    this.authHeader = authHeader;
+  }
+
+  /**
+   * A client for a vse server, whose document, bulk and search APIs accept the same requests.
+   * {@code bearerToken} may be null for a server in open mode.
+   */
+  public static ElasticsearchClient forVse(String baseUrl, String bearerToken) {
+    return new ElasticsearchClient(baseUrl,
+        bearerToken == null || bearerToken.isBlank() ? null : "Bearer " + bearerToken, true);
+  }
+
+  /** Sends a JSON request and returns the parsed response; throws on a status of 300 or more. */
+  public JsonNode request(String method, String path, String jsonBody) throws IOException {
+    return send(method, path, jsonBody, "application/json");
   }
 
   public record Hit(String id, float score) {}
@@ -106,7 +124,7 @@ public final class ElasticsearchClient {
       }
       sb.append(json.writeValueAsString(src)).append('\n');
     }
-    JsonNode resp = send("POST", "_bulk", sb.toString(), "application/x-ndjson");
+    JsonNode resp = send("POST", index + "/_bulk", sb.toString(), "application/x-ndjson");
     if (resp.path("errors").asBoolean(false)) {
       throw new IOException("bulk had errors: " + resp.path("items").get(0));
     }
