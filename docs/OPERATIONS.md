@@ -97,3 +97,45 @@ The tool takes the directory's lock, so it cannot write into a directory a runni
 | concurrent same-id writes, repeated ids in bulk, recovery after force merge | `StorageReliabilityTest`, `SearchIndexTest` |
 | backup → isolated restore, tamper detection, point-in-time consistency | `StorageReliabilityTest` |
 | low disk blocks documents but not reads or deletes; data-directory lock | `StorageReliabilityTest` |
+
+## Resource limits
+
+Every limit is **per process**. With several instances (a load-balanced fleet, or serverless
+instances that scale out), each enforces its own limits; a global quota needs a gateway or API
+manager in front. `GET /_bench/_defaults` reports the benchmark limits in force.
+
+Select a profile with `--limits default|demo` (`VSE_LIMITS`). A `read-only` server defaults to
+`demo`.
+
+| limit | default | demo | response when exceeded |
+|---|---:|---:|---|
+| request body (`--max-body-mb`) | 200 MiB | 16 KiB | `413`, checked against `Content-Length` before reading |
+| operations per `_bulk` | 100,000 | 1 | `413`, nothing applied |
+| concurrent searches | max(8, 8 × cores) | 8 | `429` + `Retry-After: 1` after waiting ≤ 1 s (demo 0.5 s) |
+| concurrent write requests | max(4, 2 × cores) | 1 | same |
+| `size`, `k`, fusion window | 10,000 | 100 | `400` |
+| `num_candidates` | 10,000 | 1,000 | `400` |
+| query vector dims | must equal the index's | same | `400` |
+| HNSW `m` / `ef_construction`, IVF `nlist` at index creation | 128 / 2,048 / 65,536 | 32 / 200 / 1,024 | `400` |
+| heap after GC (circuit breaker) | 92% | 85% | `429 circuit_breaking_exception` for writes, index creation, benchmarks, demo loads, restores. Searches, reads and deletes continue |
+| expensive operations per client per minute | 30 | 6 | `429` + `Retry-After` (benchmarks, explorer, demo load, force merge, backup, restore) |
+| all API requests per client per minute | off | 600 | `429` + `Retry-After` |
+| concurrent force merges | 1 | 1 | `429` |
+| benchmark jobs | 1 running | 1 running | `409` while one runs |
+| benchmark duration (`--bench-timeout-s`) | 15 min | 30 s | job cancelled, status `timed_out`, memory released |
+| benchmark size (n / dims / n×dims / queries / configs) | 200k / 1,024 / 40M / 2,000 / 80 | 5,000 / 64 / 320k / 120 / 18 | `400` |
+| explorer points | 6,000 | 2,000 | `400` |
+| request read / response write time (`--request-timeout-s`) | 300 s | 30 s | connection closed by the JDK server |
+| free disk (`--disk-min-free-mb`) | 512 MiB | 512 MiB | `507` for new documents |
+
+Clients are identified by their TCP peer address. Behind a reverse proxy, pass
+`--trust-forwarded-for true` so the first `X-Forwarded-For` address is used. Enable it only when
+the proxy overwrites that header; otherwise a client could choose its own identity. The
+rate-limit table holds at most 10,000 clients. Idle entries are evicted first, and any further
+new clients share one overflow bucket.
+
+The demo profile matches the caps of the serverless demo adapter (`api/index.mjs`: n ≤ 5,000,
+dims ≤ 64, n × dims ≤ 320,000, ≤ 120 queries, ≤ 18 configurations, one benchmark at a time).
+
+**Not bounded yet:** a single search has no wall-clock timeout. Its cost is bounded by
+`num_candidates`, `k` and the index size, but an exact scan of a large index runs to completion.

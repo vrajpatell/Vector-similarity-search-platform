@@ -452,6 +452,10 @@ public final class SearchIndex implements Closeable {
   }
 
   public SearchResponse search(SearchRequest req) {
+    if (req.knn() != null && req.knn().vector().length != settings.dims()) {
+      throw new IllegalArgumentException("query vector has " + req.knn().vector().length
+          + " dims, index [" + name + "] has " + settings.dims());
+    }
     long t0 = System.nanoTime();
     lock.readLock().lock();
     try {

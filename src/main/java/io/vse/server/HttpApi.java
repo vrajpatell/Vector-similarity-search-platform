@@ -71,7 +71,6 @@ import java.util.concurrent.Executors;
 public final class HttpApi implements AutoCloseable {
 
   private static final System.Logger LOG = System.getLogger(HttpApi.class.getName());
-  static final long MAX_BODY_BYTES = 200L * 1024 * 1024;
   public static final String VERSION = "0.1.0";
 
   private final SearchEngine engine;
@@ -81,9 +80,17 @@ public final class HttpApi implements AutoCloseable {
   private final RequestParser parser = new RequestParser(json);
   private final HttpServer server;
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-  private final BenchmarkJobs benchmarks = new BenchmarkJobs();
+  private final BenchmarkJobs benchmarks;
   private final HnswExplorer explorer = new HnswExplorer();
   private final Security security;
+  private final Limits limits;
+  private final java.util.concurrent.Semaphore searchSlots;
+  private final java.util.concurrent.Semaphore writeSlots;
+  private final java.util.concurrent.Semaphore maintenanceSlot = new java.util.concurrent.Semaphore(1);
+  private final RateLimiter requestRate;
+  private final RateLimiter expensiveRate;
+  private final MemoryGuard memory;
+  private volatile boolean trustForwardedFor;
 
   /** An unauthenticated API: for tests, embedding and loopback-only servers. */
   public HttpApi(SearchEngine engine, String host, int port) throws IOException {
@@ -92,11 +99,42 @@ public final class HttpApi implements AutoCloseable {
 
   public HttpApi(SearchEngine engine, String host, int port, Security security)
       throws IOException {
+    this(engine, host, port, security, Limits.defaults());
+  }
+
+  public HttpApi(SearchEngine engine, String host, int port, Security security, Limits limits)
+      throws IOException {
     this.engine = engine;
     this.security = security;
+    this.limits = limits;
+    this.searchSlots = new java.util.concurrent.Semaphore(limits.maxConcurrentSearches());
+    this.writeSlots = new java.util.concurrent.Semaphore(limits.maxConcurrentWrites());
+    this.requestRate = new RateLimiter(limits.requestsPerMinute());
+    this.expensiveRate = new RateLimiter(limits.expensivePerMinute());
+    this.memory = new MemoryGuard(limits.heapLimit());
+    this.benchmarks = new BenchmarkJobs(limits.benchTimeoutMillis());
+    explorer.setMaxPoints(limits.explorerMaxPoints());
     this.server = HttpServer.create(new InetSocketAddress(host, port), 256);
     server.createContext("/", this::handle);
     server.setExecutor(executor);
+  }
+
+  /**
+   * Identify clients by the first {@code X-Forwarded-For} address for rate limiting. Only enable
+   * behind a proxy that sets the header itself; otherwise clients could pick their own key.
+   */
+  public void trustForwardedFor(boolean trust) {
+    this.trustForwardedFor = trust;
+  }
+
+  /** Test hook: the search slots, so a test can occupy them. */
+  java.util.concurrent.Semaphore searchSlots() {
+    return searchSlots;
+  }
+
+  /** Test hook for the heap circuit breaker. */
+  void setHeapProbe(java.util.function.DoubleSupplier probe) {
+    memory.setProbe(probe);
   }
 
   public void start() {
@@ -129,6 +167,11 @@ public final class HttpApi implements AutoCloseable {
     Response response;
     try {
       response = route(ex);
+    } catch (Rejected e) {
+      if (e.retryAfterSeconds > 0) {
+        ex.getResponseHeaders().set("Retry-After", Long.toString(e.retryAfterSeconds));
+      }
+      response = error(e.status, e.type, e.getMessage());
     } catch (Security.Denied e) {
       if (e.status == 401) {
         ex.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"vse\"");
@@ -215,6 +258,8 @@ public final class HttpApi implements AutoCloseable {
       return asset(parts.length == 1 ? "index.html" : parts[1]);
     }
     Principal who = security.authenticate(ex.getRequestHeaders().getFirst("Authorization"));
+    String client = clientKey(ex);
+    rateLimit(requestRate, client, "requests");
     if (first.equals("_security") && parts.length == 2 && parts[1].equals("_authenticate")) {
       security.authorize(who, Permission.READ, null);
       return ok(Map.of("username", who.name(), "mode", security.mode().name().toLowerCase(),
@@ -223,10 +268,15 @@ public final class HttpApi implements AutoCloseable {
     }
     if (first.equals("_bench")) {
       security.authorize(who, Permission.BENCH, null);
+      if (method.equals("POST") && parts.length == 1) {
+        rateLimit(expensiveRate, client, "expensive operations");
+        checkMemory();
+      }
       return bench(ex, method, parts);
     }
     if (first.equals("_viz") && parts.length == 3 && parts[1].equals("hnsw") && method.equals("POST")) {
       security.authorize(who, Permission.BENCH, null);
+      rateLimit(expensiveRate, client, "expensive operations");
       return switch (parts[2]) {
         case "build" -> ok(explorer.build(body(ex)));
         case "search" -> ok(explorer.search(body(ex)));
@@ -235,6 +285,8 @@ public final class HttpApi implements AutoCloseable {
     }
     if (first.equals("_demo") && parts.length == 2 && parts[1].equals("products") && method.equals("POST")) {
       security.authorize(who, Permission.MANAGE, null); // refuse before reading the body
+      rateLimit(expensiveRate, client, "expensive operations");
+      checkMemory();
       JsonNode b = body(ex);
       String target = b.path("index").asText("demo-products");
       security.authorize(who, Permission.MANAGE, target);
@@ -242,6 +294,11 @@ public final class HttpApi implements AutoCloseable {
           b.path("type").asText("hnsw"), b.path("replace").asBoolean(false)));
     }
     if (first.equals("_backup")) {
+      if (!method.equals("GET")) {
+        security.authorize(who, Permission.MANAGE, null);
+        rateLimit(expensiveRate, client, "expensive operations");
+        checkMemory();
+      }
       return backup(ex, who, method, parts);
     }
     if (first.equals("_cat") && parts.length > 1 && parts[1].equals("indices")) {
@@ -303,7 +360,8 @@ public final class HttpApi implements AutoCloseable {
           ? Permission.MANAGE : Permission.READ, index);
       return switch (method) {
         case "PUT" -> {
-          engine.create(index, IndexSettings.fromJson(body(ex)));
+          checkMemory();
+          engine.create(index, checkIndexSettings(IndexSettings.fromJson(body(ex))));
           yield ok(Map.of("acknowledged", true, "index", index));
         }
         case "GET" -> {
@@ -325,18 +383,39 @@ public final class HttpApi implements AutoCloseable {
 
     String action = parts[1];
     // Authorize before looking the index up, so a caller cannot probe which indices exist.
-    security.authorize(who, permission(action, method), index);
+    Permission needed = permission(action, method);
+    security.authorize(who, needed, index);
     SearchIndex idx = engine.get(index);
     return switch (action) {
-      case "_doc" -> doc(ex, idx, method, parts.length > 2 ? parts[2] : null);
-      case "_bulk" -> bulk(ex, idx);
-      case "_search" -> search(ex, idx);
-      case "_flush" -> {
-        idx.flush();
-        yield ok(Map.of("acknowledged", true));
+      case "_doc" -> {
+        if (needed == Permission.WRITE) {
+          if (!method.equals("DELETE")) {
+            checkMemory();
+          }
+          yield withSlot(writeSlots, "write", () -> doc(ex, idx, method, parts.length > 2 ? parts[2] : null));
+        }
+        yield doc(ex, idx, method, parts.length > 2 ? parts[2] : null);
       }
+      case "_bulk" -> {
+        checkMemory();
+        yield withSlot(writeSlots, "write", () -> bulk(ex, idx));
+      }
+      case "_search" -> withSlot(searchSlots, "search", () -> search(ex, idx));
+      case "_flush" -> withSlot(writeSlots, "write", () -> {
+        idx.flush();
+        return ok(Map.of("acknowledged", true));
+      });
       case "_forcemerge" -> {
-        idx.forceMerge();
+        rateLimit(expensiveRate, client, "expensive operations");
+        if (!maintenanceSlot.tryAcquire()) {
+          throw new Rejected(429, "es_rejected_execution_exception",
+              "a force merge is already running; retry when it finishes", 5);
+        }
+        try {
+          idx.forceMerge();
+        } finally {
+          maintenanceSlot.release();
+        }
         yield ok(Map.of("acknowledged", true, "docs", idx.docCount()));
       }
       case "_stats" -> ok(idx.stats());
@@ -413,6 +492,89 @@ public final class HttpApi implements AutoCloseable {
     return methodNotAllowed(method);
   }
 
+  /** A request refused for capacity reasons: 413 or 429, optionally with Retry-After. */
+  static final class Rejected extends RuntimeException {
+    final int status;
+    final String type;
+    final long retryAfterSeconds;
+
+    Rejected(int status, String type, String message, long retryAfterSeconds) {
+      super(message, null, false, false);
+      this.status = status;
+      this.type = type;
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
+  }
+
+  private interface Action {
+    Response run() throws IOException;
+  }
+
+  /** Runs {@code action} holding one of {@code slots}, waiting at most the queue timeout. */
+  private Response withSlot(java.util.concurrent.Semaphore slots, String what, Action action)
+      throws IOException {
+    boolean acquired;
+    try {
+      acquired = slots.tryAcquire(limits.queueTimeoutMillis(),
+          java.util.concurrent.TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      acquired = false;
+    }
+    if (!acquired) {
+      throw new Rejected(429, "es_rejected_execution_exception", "too many concurrent " + what
+          + " requests (limit " + (what.equals("search") ? limits.maxConcurrentSearches()
+          : limits.maxConcurrentWrites()) + "); retry shortly", 1);
+    }
+    try {
+      return action.run();
+    } finally {
+      slots.release();
+    }
+  }
+
+  private void rateLimit(RateLimiter limiter, String client, String what) {
+    long wait = limiter.acquire(client, System.nanoTime());
+    if (wait > 0) {
+      throw new Rejected(429, "rate_limited_exception", "rate limit for " + what
+          + " exceeded; retry in " + wait + " s", wait);
+    }
+  }
+
+  private void checkMemory() {
+    String why = memory.check();
+    if (why != null) {
+      throw new Rejected(429, "circuit_breaking_exception", why
+          + "; writes and benchmarks are paused until memory is freed", 5);
+    }
+  }
+
+  private String clientKey(HttpExchange ex) {
+    if (trustForwardedFor) {
+      String fwd = ex.getRequestHeaders().getFirst("X-Forwarded-For");
+      if (fwd != null && !fwd.isBlank()) {
+        return fwd.split(",")[0].trim();
+      }
+    }
+    return ex.getRemoteAddress().getAddress().getHostAddress();
+  }
+
+  /** Graph construction limits, applied when an index is created over HTTP. */
+  private IndexSettings checkIndexSettings(IndexSettings s) {
+    if (s.hnsw().m() > limits.maxHnswM()) {
+      throw new IllegalArgumentException("m must be <= " + limits.maxHnswM() + " on this server");
+    }
+    if (s.hnsw().efConstruction() > limits.maxEfConstruction()) {
+      throw new IllegalArgumentException("ef_construction must be <= "
+          + limits.maxEfConstruction() + " on this server");
+    }
+    if (s.ivf().nlist() > limits.maxIvfNlist()) {
+      throw new IllegalArgumentException("nlist must be <= " + limits.maxIvfNlist()
+          + " on this server");
+    }
+    return s;
+  }
+
   /** The permission an index-level action needs. */
   static Permission permission(String action, String method) {
     return switch (action) {
@@ -428,7 +590,9 @@ public final class HttpApi implements AutoCloseable {
     if (parts.length == 1) {
       return switch (method) {
         case "POST" -> {
-          BenchmarkSpec spec = BenchmarkSpec.fromJson(body(ex)).checkServerLimits();
+          BenchmarkSpec spec = BenchmarkSpec.fromJson(body(ex)).checkLimits(limits.benchMaxN(),
+              limits.benchMaxDims(), limits.benchMaxValues(), limits.benchMaxQueries(),
+              limits.benchMaxConfigs());
           yield new Response(202, BenchmarkJobs.view(benchmarks.submit(spec), false));
         }
         case "GET" -> ok(Map.of("jobs",
@@ -437,11 +601,18 @@ public final class HttpApi implements AutoCloseable {
       };
     }
     if (parts[1].equals("_defaults")) {
-      BenchmarkSpec d = BenchmarkSpec.defaults(20_000, 64);
-      return ok(Map.of("spec", d, "limits", Map.of(
-          "max_n", BenchmarkSpec.MAX_N, "max_dims", BenchmarkSpec.MAX_DIMS,
-          "max_values", BenchmarkSpec.MAX_VALUES, "max_queries", BenchmarkSpec.MAX_QUERIES,
-          "cores", Runtime.getRuntime().availableProcessors())));
+      BenchmarkSpec d = BenchmarkSpec.defaults(Math.min(20_000, limits.benchMaxN()),
+          Math.min(64, limits.benchMaxDims()));
+      Map<String, Object> lim = new java.util.LinkedHashMap<>();
+      lim.put("max_n", limits.benchMaxN());
+      lim.put("max_dims", limits.benchMaxDims());
+      lim.put("max_values", limits.benchMaxValues());
+      lim.put("max_queries", limits.benchMaxQueries());
+      lim.put("max_configs", limits.benchMaxConfigs());
+      lim.put("timeout_ms", limits.benchTimeoutMillis());
+      lim.put("explorer_max_points", limits.explorerMaxPoints());
+      lim.put("cores", Runtime.getRuntime().availableProcessors());
+      return ok(Map.of("spec", d, "limits", lim));
     }
     BenchmarkJobs.Job job = benchmarks.get(parts[1]);
     if (job == null) {
@@ -556,6 +727,10 @@ public final class HttpApi implements AutoCloseable {
               "bulk line " + lineNo + ": unsupported action [" + type + "]");
         }
         actions.add(type);
+        if (ops.size() > limits.maxBulkOps()) {
+          throw new Rejected(413, "content_too_long_exception", "bulk request has more than "
+              + limits.maxBulkOps() + " operations; split it", 0);
+        }
       }
     }
     List<String> errors = idx.bulk(ops);
@@ -584,6 +759,7 @@ public final class HttpApi implements AutoCloseable {
   private Response search(HttpExchange ex, SearchIndex idx) throws IOException {
     JsonNode body = body(ex);
     SearchRequest req = parser.search(body);
+    checkSearchLimits(req, idx);
     SearchResponse r = idx.search(req);
     ObjectNode resp = json.createObjectNode();
     resp.put("took", r.tookMicros() / 1000);
@@ -612,6 +788,33 @@ public final class HttpApi implements AutoCloseable {
     return ok(resp);
   }
 
+  private void checkSearchLimits(SearchRequest req, SearchIndex idx) {
+    int window = limits.maxResultWindow();
+    if (req.size() > window) {
+      throw new IllegalArgumentException("size must be <= " + window + " (max_result_window)");
+    }
+    if (req.knn() != null) {
+      if (req.knn().k() > window) {
+        throw new IllegalArgumentException("k must be <= " + window + " (max_result_window)");
+      }
+      if (req.knn().params().numCandidates() > limits.maxNumCandidates()) {
+        throw new IllegalArgumentException("num_candidates must be <= "
+            + limits.maxNumCandidates());
+      }
+      if (req.knn().vector().length != idx.settings().dims()) {
+        throw new IllegalArgumentException("query vector has " + req.knn().vector().length
+            + " dims, index [" + idx.name() + "] has " + idx.settings().dims());
+      }
+    }
+    int fusionWindow = switch (req.fusion()) {
+      case SearchRequest.Fusion.Rrf r -> r.windowSize();
+      case SearchRequest.Fusion.Linear l -> l.windowSize();
+    };
+    if (fusionWindow > window) {
+      throw new IllegalArgumentException("rank_window_size must be <= " + window);
+    }
+  }
+
   private JsonNode body(HttpExchange ex) throws IOException {
     byte[] raw = readBody(ex);
     if (raw.length == 0) {
@@ -620,11 +823,22 @@ public final class HttpApi implements AutoCloseable {
     return json.readTree(raw);
   }
 
-  private static byte[] readBody(HttpExchange ex) throws IOException {
+  private byte[] readBody(HttpExchange ex) throws IOException {
+    long max = limits.maxBodyBytes();
+    String declared = ex.getRequestHeaders().getFirst("Content-Length");
+    if (declared != null) {
+      try {
+        if (Long.parseLong(declared.trim()) > max) {
+          throw new BodyTooLargeException(max); // refuse before reading a byte
+        }
+      } catch (NumberFormatException e) {
+        throw new IllegalArgumentException("invalid Content-Length");
+      }
+    }
     try (InputStream in = ex.getRequestBody()) {
-      byte[] data = in.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, MAX_BODY_BYTES + 1));
-      if (data.length > MAX_BODY_BYTES) {
-        throw new BodyTooLargeException();
+      byte[] data = in.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, max + 1));
+      if (data.length > max) {
+        throw new BodyTooLargeException(max);
       }
       return data;
     }
@@ -650,8 +864,8 @@ public final class HttpApi implements AutoCloseable {
   }
 
   static final class BodyTooLargeException extends RuntimeException {
-    BodyTooLargeException() {
-      super("request body exceeds " + MAX_BODY_BYTES + " bytes");
+    BodyTooLargeException(long max) {
+      super("request body exceeds " + max + " bytes");
     }
   }
 }

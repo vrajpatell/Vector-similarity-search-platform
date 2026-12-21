@@ -69,13 +69,26 @@ public record BenchmarkSpec(int n, int dims, int clusters, float spread, int que
 
   /** Rejects specs that are too expensive to run inside the server. */
   public BenchmarkSpec checkServerLimits() {
-    require(n <= MAX_N, "n must be <= " + MAX_N + " for server-side runs");
-    require(dims <= MAX_DIMS, "dims must be <= " + MAX_DIMS);
-    require((long) n * dims <= MAX_VALUES, "n * dims must be <= " + MAX_VALUES);
-    require(queries <= MAX_QUERIES, "queries must be <= " + MAX_QUERIES);
-    require(efSearch.size() + nprobes.size() * quantizations.size()
-        + selectivities.size() * strategies.size() <= 80, "too many configurations (max 80)");
+    return checkLimits(MAX_N, MAX_DIMS, MAX_VALUES, MAX_QUERIES, 80);
+  }
+
+  /** Rejects specs above explicit limits (the server's configured profile). */
+  public BenchmarkSpec checkLimits(int maxN, int maxDims, long maxValues, int maxQueries,
+      int maxConfigs) {
+    require(n <= maxN, "n must be <= " + maxN + " for server-side runs");
+    require(dims <= maxDims, "dims must be <= " + maxDims);
+    require((long) n * dims <= maxValues, "n * dims must be <= " + maxValues);
+    require(queries <= maxQueries, "queries must be <= " + maxQueries);
+    require(threads <= Math.max(1, Runtime.getRuntime().availableProcessors() * 2),
+        "threads must be <= 2x the server's cores");
+    require(configurations() <= maxConfigs, "too many configurations (max " + maxConfigs + ")");
     return this;
+  }
+
+  /** Number of benchmark rows this spec produces. */
+  public int configurations() {
+    return efSearch.size() + nprobes.size() * quantizations.size()
+        + selectivities.size() * strategies.size();
   }
 
   /** Parses a snake_case JSON spec; missing fields fall back to {@link #defaults}. */

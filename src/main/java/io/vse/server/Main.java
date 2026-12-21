@@ -12,11 +12,14 @@ import java.nio.file.Path;
  *                            [--flush-threshold-mb 64]
  *                            [--security open|api-key|read-only] [--api-keys-file keys.json]
  *                            [--backup-dir ./backups] [--disk-min-free-mb 512]
+ *                            [--limits default|demo] [--max-body-mb 200] [--bench-timeout-s 900]
+ *                            [--request-timeout-s 300] [--trust-forwarded-for false]
  * </pre>
  *
  * Every option can also be supplied as an environment variable: VSE_HOST, VSE_PORT, VSE_DATA,
  * VSE_FLUSH_THRESHOLD_MB, VSE_SECURITY, VSE_API_KEYS_FILE, VSE_BACKUP_DIR,
- * VSE_DISK_MIN_FREE_MB.
+ * VSE_DISK_MIN_FREE_MB, VSE_LIMITS, VSE_MAX_BODY_MB, VSE_BENCH_TIMEOUT_S, VSE_REQUEST_TIMEOUT_S,
+ * VSE_TRUST_FORWARDED_FOR. A read-only server uses the {@code demo} limits unless told otherwise.
  *
  * <p>The server binds to loopback by default. Listening on another address needs an explicit
  * security choice (see {@link Security#configure}); otherwise it refuses to start.
@@ -40,6 +43,21 @@ public final class Main {
       System.exit(2);
       return;
     }
+    Limits limits = Limits.named(option(args, "--limits", "VSE_LIMITS",
+        security.mode() == Security.Mode.READ_ONLY ? "demo" : "default"));
+    String body = option(args, "--max-body-mb", "VSE_MAX_BODY_MB", null);
+    if (body != null) {
+      limits = limits.withBodyBytes(Long.parseLong(body) << 20);
+    }
+    String bench = option(args, "--bench-timeout-s", "VSE_BENCH_TIMEOUT_S", null);
+    if (bench != null) {
+      limits = limits.withBenchTimeoutMillis(Long.parseLong(bench) * 1000);
+    }
+    String timeout = option(args, "--request-timeout-s", "VSE_REQUEST_TIMEOUT_S",
+        Integer.toString(limits.requestTimeoutSeconds()));
+    // Read by the JDK HTTP server when it loads: bounds slow request reads and response writes.
+    System.setProperty("sun.net.httpserver.maxReqTime", timeout);
+    System.setProperty("sun.net.httpserver.maxRspTime", timeout);
     SearchEngine engine = new SearchEngine(data, flushMb * 1024 * 1024);
     engine.setMinFreeDiskBytes(Long.parseLong(
         option(args, "--disk-min-free-mb", "VSE_DISK_MIN_FREE_MB", "512")) << 20);
@@ -51,7 +69,9 @@ public final class Main {
       System.out.println("WARNING: indices unavailable (files left untouched): "
           + engine.failedIndices().keySet());
     }
-    HttpApi api = new HttpApi(engine, host, port, security);
+    HttpApi api = new HttpApi(engine, host, port, security, limits);
+    api.trustForwardedFor(Boolean.parseBoolean(
+        option(args, "--trust-forwarded-for", "VSE_TRUST_FORWARDED_FOR", "false")));
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
       System.out.println("shutting down: flushing indices...");
       api.close();
