@@ -35,7 +35,7 @@ mvn -q package            # builds target/vse.jar and runs the tests
 ```
 
 ```bash
-java -jar target/vse.jar --port 9400 --data ./data
+java -jar target/vse.jar --port 9400 --data ./data   # binds 127.0.0.1, no auth needed locally
 ```
 
 Then open **http://localhost:9400/** in a browser (it redirects to the web console at `/_ui/`).
@@ -74,6 +74,20 @@ curl -XPOST localhost:9400/products/_search -H 'Content-Type: application/json' 
 `profile` reports the execution strategy the planner chose (e.g. `hnsw(two_hop)`,
 `exact(filter=412)`, `ivf(nprobe=16,int8,rescore=30)`), how many vectors were scored, and the
 filter cardinality.
+
+### Security
+
+The server binds to `127.0.0.1` and needs no credentials there. To serve a network, give it API
+keys (reader, writer and admin roles, scoped by index patterns) or run it read-only:
+
+```bash
+java -cp target/vse.jar io.vse.server.security.ApiKeys ops admin '*'   # prints a key + file entry
+java -jar target/vse.jar --host 0.0.0.0 --api-keys-file keys.json
+curl -H "Authorization: Bearer $VSE_KEY" localhost:9400/_cat/indices
+```
+
+On any non-loopback address the server refuses to start without one of these choices. See
+[docs/SECURITY.md](docs/SECURITY.md).
 
 ### Index types
 
@@ -156,6 +170,8 @@ docs/            DESIGN.md (architecture & trade-offs), BENCHMARKS.md
 
 - [Design document](docs/DESIGN.md): architecture, the concurrency model, the filter planner,
   durability guarantees, alternatives considered, and the path to sharding and replication.
+- [Security](docs/SECURITY.md): API keys, roles, index patterns, read-only mode and the demo
+  loader's replacement safety.
 - [Contributing](CONTRIBUTING.md): async review etiquette, PR evidence expectations, and the
   AI-assisted development policy.
 

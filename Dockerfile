@@ -10,7 +10,9 @@ FROM eclipse-temurin:21-jre
 RUN useradd --system --uid 10001 vse && mkdir -p /data && chown vse /data
 USER vse
 COPY --from=build /src/target/vse.jar /opt/vse/vse.jar
-ENV VSE_DATA=/data VSE_PORT=9400 JAVA_OPTS="-XX:MaxRAMPercentage=75"
+# Listening on all interfaces requires a security choice: mount a keys file and set
+# VSE_API_KEYS_FILE, or set VSE_SECURITY=read-only (or open, deliberately). See docs/SECURITY.md.
+ENV VSE_DATA=/data VSE_PORT=9400 VSE_HOST=0.0.0.0 JAVA_OPTS="-XX:MaxRAMPercentage=75"
 EXPOSE 9400
 VOLUME /data
 HEALTHCHECK --interval=10s --timeout=3s CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9400"]

@@ -2,7 +2,11 @@
 services:
   vse:
     build: .
-    ports: ["9400:9400"]
+    # Local development only: unauthenticated, and published on the host's loopback only.
+    # For anything shared, use VSE_API_KEYS_FILE instead (docs/SECURITY.md).
+    environment:
+      - VSE_SECURITY=open
+    ports: ["127.0.0.1:9400:9400"]
     volumes: ["vse-data:/data"]
 
   elasticsearch:
