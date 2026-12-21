@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
-import handler from '../api/index.mjs';
+// Build-time requests use a local stub. Never consume a deployment's quota or use its token.
+const realFetch = globalThis.fetch;
+process.env.UPSTASH_REDIS_REST_URL = 'https://quota.invalid';
+process.env.UPSTASH_REDIS_REST_TOKEN = 'stub';
+globalThis.fetch = async (url, options) => url === 'https://quota.invalid'
+  ? Response.json({result:[1, 60000]}) : realFetch(url, options);
+const {default:handler} = await import('../api/index.mjs');
 async function request(url,body,expected=200,method=body?'POST':'GET'){
   const req={url,method,body,headers:{'content-type':'application/json'}};
   const res={setHeader(){},status(n){this.code=n;return this},json(x){return x},send(x){return x}};

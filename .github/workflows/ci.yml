@@ -71,6 +71,25 @@ jobs:
           path: bench-*.json
           if-no-files-found: error
 
+  demo-quota:
+    name: Shared demo quota (Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test deploy/quota.test.mjs
+        env:
+          QUOTA_TEST_CONTAINER: ${{ job.services.redis.id }}
+
   docker:
     name: Container health and restart
     runs-on: ubuntu-latest

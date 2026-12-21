@@ -290,9 +290,16 @@ class HnswIndexTest {
         assertEquals(index.search(data[2048], 10, params.withFilterStrategy(FilterStrategy.EXACT),
             filter).hits(), result.hits());
         filter.set(1200, 2048);
-        TopDocs expanded = index.search(data[2048], 10, SearchParams.defaults(1).withNumCandidates(1),
-            filter);
+        BitSet seeds = new BitSet();
+        TopDocs expanded = index.search(data[2048], 10, params, filter, (ord, level, scored) -> {
+          if (level == 0 && scored) {
+            seeds.set(ord);
+          }
+        });
         assertEquals(10, expanded.hits().size());
+        for (int i = 0; i < 2048; i += 512) {
+          assertTrue(seeds.get(i), "missing layer-zero entry " + i);
+        }
       }
     }
   }

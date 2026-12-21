@@ -9,8 +9,8 @@ package io.vse.index.hnsw;
  *     exactly by {@link io.vse.core.FilterStrategy#AUTO}
  * @param twoHopSelectivity filters matching less than this fraction (but above
  *     {@code exactSelectivity}) use 2-hop (ACORN-1 style) traversal under AUTO
- * @param exactCostRatio base AUTO scan budget in multiples of
- *     {@code ef * m} documents. A graph search scores roughly {@code ef * m}
+ * @param exactCostRatio base AUTO scan budget in multiples of {@code ef * m} documents.
+ *     A graph search scores roughly {@code ef * m}
  *     vectors, and each of those costs several sequential-scan steps (random memory access, the
  *     visited set, the candidate queue), so scanning a few times more vectors is still cheaper.
  *     Calibrated at 4 on 5k, 20k and 100k vector runs, where the measured cost of a graph visit

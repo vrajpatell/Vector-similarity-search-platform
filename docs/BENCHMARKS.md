@@ -210,7 +210,28 @@ What the filter tables show:
 - At 100k, filtered traversal at 0.5% scores 84k vectors per query (116 QPS). The exact scan of
   the ~500 matches runs at 117k QPS.
 
-## Planner validation (v0.2)
+## Adaptive filtered search
+
+For cosine vectors with at least 32 dimensions, the default AUTO planner samples every 16th
+completed insertion from size 512. It reuses the nearest layer-zero score from graph construction.
+After 32 samples, it compares the average normalized excess cosine with the expected nearest
+cosine for random unit vectors. The average gives recent samples weight 1/128 after 128 samples.
+
+- Above 0.55, tight neighborhoods halve the scan budget in the two-hop selectivity range.
+- Below 0.04, diffuse neighborhoods raise the scan budget up to tenfold. The additional
+  allowance never raises it past 65,536 matches. Beyond the budget, AUTO tries four more
+  layer-zero entries and up to four times the beam width, capping the increase at 1,000.
+- Other cases retain the base budget. Nondefault ratios, forced strategies and unfiltered
+  queries keep their previous behavior. A ratio of zero disables cost calibration.
+
+These are heuristics for the default cosine index. Graph traversal remains approximate. Use
+`filter_strategy: exact` for guaranteed recall. To reproduce the CI checks, run the planner
+suite for 20000x64 and 100000x128, then run `python3 bench/check-planner.py REPORT.json SIZE`
+for each size. The check covers both thread counts, both filter types and 5%, 20% and 50%
+selectivity. It requires exact R@10 on the diffuse cases and reports AUTO QPS relative to the
+fastest forced strategy. Timing varies across runners and stays advisory.
+
+## Planner validation before adaptive search (v0.2 baseline)
 
 `auto` scans exactly when the filter matches at most `exact_cost_ratio × ef × m` documents
 (4 × 100 × 16 = 6,400 here) or below 1% selectivity; otherwise it traverses the graph (two-hop
@@ -358,12 +379,9 @@ Best forced = the fastest of exact, filtered_traversal and two_hop with R@10 >= 
      structure.
    - Workarounds today: `filter_strategy: exact` per request, or a larger `exact_cost_ratio` on
      such indices.
-   - The fix (an adaptive planner that uses observed visits per query) is listed under next
-     milestones.
 
-The CI gate checks that exact rows are exact everywhere and that AUTO keeps R@10 ≥ 0.93 on the
-20k configuration CI runs ([`bench/thresholds-planner.json`](../bench/thresholds-planner.json)).
-Finding 4 is documented, not gated.
+The archived results above describe the fixed-cost planner. CI retains the original thresholds
+for the historical report and additionally runs the adaptive checks on freshly built indexes.
 
 ## Metadata memory: adaptive postings (v0.2)
 
@@ -465,7 +483,24 @@ Clusters overlap almost completely, so there is little structure to exploit; thi
 
 ## Side by side with Elasticsearch 8.17.0
 
-### Same HTTP path (v0.2)
+### Concurrent HTTP comparison
+
+Run both servers, then execute the same workload as CI.
+
+```bash
+java -cp target/vse.jar io.vse.es.EsCompare --es http://localhost:9200 \
+  --vse http://127.0.0.1:9400 --n 10000 --dims 64 --queries 300 --clients 1,4,8 --json es-compare.json
+```
+
+Each client count gets a warm-up pass and a measured pass over the same 300 queries per engine,
+with one outstanding request per worker. QPS uses elapsed wall time and percentiles use individual
+HTTP request times. Recall comparisons run outside the timed interval. The `vse-es-compare/2`
+report records clients and query counts for each row. The in-process reference stays single-threaded.
+The default is one client. The harness creates unique temporary indexes and removes them after use.
+This is a closed-loop unfiltered kNN test on a shared runner. Repeat on dedicated hardware before
+drawing capacity conclusions.
+
+### Same HTTP path (v0.2 single-client baseline)
 
 `io.vse.es.EsCompare --vse`. One HTTP client sends identical `/{index}/_bulk` loads and `knn`
 `_search` requests to both engines, one at a time, after the same warm-up pass.

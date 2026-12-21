@@ -215,6 +215,7 @@ public final class HnswIndex implements VectorIndex {
 
     // Phase 2: on each layer the node lives on, find candidates, select diverse neighbours and
     // create bidirectional links.
+    float nearest = Float.NaN;
     int[] entryPoints = {cur};
     int epCount = 1;
     for (int lc = Math.min(level, ep.level()); lc >= 0; lc--) {
@@ -222,12 +223,8 @@ public final class HnswIndex implements VectorIndex {
       NeighborQueue results = searchLayer(v, entryPoints, epCount, config.efConstruction(), lc,
           null, false, visited, new Stats(), Long.MAX_VALUE, buffer);
       List<ScoredDoc> candidates = results.drainDescending();
-      if (lc == 0 && (ord & 15) == 0 && dims >= 32 && similarity == VectorSimilarity.COSINE
-          && config.exactCostRatio() == HnswConfig.DEFAULT.exactCostRatio() && !candidates.isEmpty()) {
-        int size = count.get();
-        if (size >= 512) {
-          sampleShape(size, candidates.get(0).score());
-        }
+      if (lc == 0 && !candidates.isEmpty()) {
+        nearest = candidates.get(0).score();
       }
       int maxC = lc == 0 ? maxConn0 : maxConn;
       List<ScoredDoc> selected = selectDiverse(candidates, maxC, ord);
@@ -247,7 +244,11 @@ public final class HnswIndex implements VectorIndex {
       }
     }
 
-    count.incrementAndGet();
+    int size = count.incrementAndGet();
+    if (size >= 512 && (size & 15) == 0 && dims >= 32 && similarity == VectorSimilarity.COSINE
+        && config.exactCostRatio() == HnswConfig.DEFAULT.exactCostRatio() && Float.isFinite(nearest)) {
+      sampleShape(size, nearest);
+    }
     if (level > ep.level()) {
       synchronized (entryLock) {
         if (level > entry.level()) {

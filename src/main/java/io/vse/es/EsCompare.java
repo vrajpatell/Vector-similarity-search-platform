@@ -110,7 +110,7 @@ public final class EsCompare {
       try {
         double build = load(vse, index, base, false);
         for (int concurrency : clients) {
-          rows.add(overHttp("vse", vse, index, "hnsw" + " (m=16, efc=100, nc="
+          rows.add(overHttp("vse", vse, index, "hnsw (m=16, efc=100, nc="
               + numCandidates + ")", build, queries, truth, k, numCandidates, concurrency));
         }
       } finally {

@@ -14,7 +14,7 @@ import java.util.Locale;
  *       scored; instead their neighbour lists are expanded, so the search moves through the
  *       predicate subgraph with a 2-hop neighbourhood. Cuts distance computations substantially for
  *       mid-selectivity filters.
- *   <li>{@link #AUTO}: chosen from filter selectivity at query time.
+ *   <li>{@link #AUTO}: chosen from match count, selectivity and index statistics.
  * </ul>
  */
 public enum FilterStrategy {

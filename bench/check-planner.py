@@ -22,3 +22,6 @@ for shape in ("clustered", "near_isotropic"):
             sys.exit("AUTO or exact recall regression")
         if shape == "near_isotropic" and auto["recall_at_10"] != 1:
             sys.exit("Diffuse benchmark filters should have exact recall")
+        if shape == "clustered" and (name, sel) in {("20000x64", 0.2), ("100000x128", 0.05)}:
+            if auto["strategy_used"] != "hnsw(two_hop)":
+                sys.exit("Unexpected plan for tight clusters at mid selectivity")

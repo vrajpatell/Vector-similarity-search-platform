@@ -1,6 +1,6 @@
 {
   "schema": "vse-bench-report/1",
-  "about": "Gate for the planner validation report (ReportBench --suite planner). Rows answered by an exact scan must be exact everywhere. AUTO's recall is gated on the 20000x64 configuration CI runs; floors sit below the lowest measured value in docs/results/bench-report-v0.2.0-dev-planner.json. AUTO's recall on near-isotropic 100k data at 20-50% selectivity (0.49-0.83) is a known limitation documented in docs/BENCHMARKS.md, not gated. QPS is never gated.",
+  "about": "Historical v0.2 and current 20k report thresholds. CI additionally runs bench/check-planner.py on fresh 20k and 100k reports, including the near-isotropic cases. QPS stays advisory.",
   "min_queries": 300,
   "required_configs": [{"name": "20000x64", "suite": "planner"}],
   "recall": [
