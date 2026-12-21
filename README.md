@@ -170,6 +170,8 @@ docs/            DESIGN.md (architecture & trade-offs), BENCHMARKS.md
 
 - [Design document](docs/DESIGN.md): architecture, the concurrency model, the filter planner,
   durability guarantees, alternatives considered, and the path to sharding and replication.
+- [Operations](docs/OPERATIONS.md): durability guarantees, recovery behaviour, backup and
+  restore.
 - [Security](docs/SECURITY.md): API keys, roles, index patterns, read-only mode and the demo
   loader's replacement safety.
 - [Contributing](CONTRIBUTING.md): async review etiquette, PR evidence expectations, and the

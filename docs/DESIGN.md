@@ -262,6 +262,10 @@ for vectors, about 3× smaller and much faster to parse than JSON arrays).
 - On replay, a damaged **tail** (the last record is cut short or fails its checksum, as when the
   process dies mid-write) is logged and truncated, and recovery continues; under `request`
   durability those writes were never acknowledged.
+- No length field is trusted. A record longer than 256 MiB (`MAX_RECORD_BYTES`) is never
+  written and is treated as damage on replay. Document decoding checks every length against the
+  bytes actually left before it allocates, so a corrupt length fails fast instead of allocating
+  gigabytes.
 - A damaged record **followed by intact records** is corruption of acknowledged data, and
   truncating there would silently drop every later write. Replay scans past the damage for an
   intact record (length, bounds and CRC32C all valid). If it finds one, it refuses to open the
@@ -278,6 +282,29 @@ for vectors, about 3× smaller and much faster to parse than JSON arrays).
 documents to `snapshot.bin.tmp`, fsyncs it, atomically renames it over `snapshot.bin`, fsyncs the
 directory, then truncates the WAL. A crash at any point leaves either the old or the new snapshot
 intact. A CRC32C trailer detects corruption.
+
+- **Interrupted snapshot.** A leftover `snapshot.bin.tmp` was never renamed, so the previous
+  snapshot plus the WAL still hold everything. Recovery deletes the leftover file.
+- **Crash between the rename and the WAL truncation.** The new snapshot already contains the
+  effect of every logged operation, and replaying a complete suffix of history on top of its own
+  result is idempotent per id: the last logged operation for an id equals the snapshot's state for
+  it. `StorageReliabilityTest.crashBetweenSnapshotRenameAndLogTruncationReplaysToTheSameState`
+  checks this.
+- **Corrupted snapshot.** Recovery refuses the index with `CorruptedSnapshotException` and never
+  falls back to an empty index. The engine keeps serving its other indices, reports this one as
+  unavailable (`503`, health `red`), and modifies neither of its files. The name cannot be reused
+  or deleted through the API until an operator restores or removes the files.
+
+### 6.2a Process-level guarantees
+
+- `node.lock` in the data directory is held with an OS file lock. A second process opening the
+  same directory fails at startup instead of interleaving WAL records.
+- Below `--disk-min-free-mb` (default 512) of free space, new documents are refused with `507`.
+  Reads, searches and deletes continue, and the block lifts by itself once space is freed.
+- `CrashRecoveryTest` kills a writing process with SIGKILL at random points across five
+  rounds, including mid-flush and mid-force-merge, and checks every acknowledged operation.
+  SIGKILL does not lose the OS page cache, so this test covers process crashes, not power loss.
+  Power loss is covered by the fsync discipline above and is not exercised by an automated test.
 
 ### 6.3 Recovery and its trade-off
 Recovery loads the snapshot, rebuilds the indices **in parallel**, then replays the WAL in order.
