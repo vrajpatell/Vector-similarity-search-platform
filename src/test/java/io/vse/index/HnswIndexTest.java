@@ -261,4 +261,39 @@ class HnswIndexTest {
       }
     }
   }
+
+  @Test
+  void cosinePlannerAdaptsWithoutChangingForcedStrategies() {
+    for (float spread : new float[] {0.5f, 1.5f, 10f}) {
+      float[][] data = Datasets.gaussianMixture(2049, 64, 10, spread, 42);
+      HnswIndex index = new HnswIndex(64, VectorSimilarity.COSINE, HnswConfig.DEFAULT,
+          new java.util.Random(42)::nextDouble);
+      for (int i = 0; i < 2048; i++) {
+        index.add(i, data[i]);
+      }
+      FilterStrategy mid = spread == 0.5f ? FilterStrategy.TWO_HOP : FilterStrategy.EXACT;
+      assertEquals(mid, index.plan(FilterStrategy.AUTO, 4000, 20000, 100));
+      assertEquals(mid, index.plan(FilterStrategy.AUTO, 5000, 100000, 100));
+      assertEquals(FilterStrategy.EXACT, index.plan(FilterStrategy.AUTO, 1000, 20000, 100));
+      assertEquals(FilterStrategy.FILTERED_TRAVERSAL,
+          index.plan(FilterStrategy.FILTERED_TRAVERSAL, 50000, 100000, 100));
+      if (spread == 10f) {
+        assertEquals(FilterStrategy.EXACT, index.plan(FilterStrategy.AUTO, 20000, 100000, 100));
+        assertEquals(FilterStrategy.EXACT, index.plan(FilterStrategy.AUTO, 50000, 100000, 100));
+        assertEquals(FilterStrategy.FILTERED_TRAVERSAL,
+            index.plan(FilterStrategy.AUTO, 80000, 100000, 100));
+        BitSet filter = new BitSet();
+        filter.set(0, 1200);
+        SearchParams params = SearchParams.defaults(10).withNumCandidates(10);
+        TopDocs result = index.search(data[2048], 10, params, filter);
+        assertTrue(result.strategy().startsWith("exact"));
+        assertEquals(index.search(data[2048], 10, params.withFilterStrategy(FilterStrategy.EXACT),
+            filter).hits(), result.hits());
+        filter.set(1200, 2048);
+        TopDocs expanded = index.search(data[2048], 10, SearchParams.defaults(1).withNumCandidates(1),
+            filter);
+        assertEquals(10, expanded.hits().size());
+      }
+    }
+  }
 }
