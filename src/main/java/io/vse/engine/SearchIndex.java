@@ -116,8 +116,7 @@ public final class SearchIndex implements Closeable {
     final ConcurrentBitSet deleted = new ConcurrentBitSet();
     final AtomicInteger deletedCount = new AtomicInteger();
     final AtomicInteger nextOrd = new AtomicInteger();
-    final ConcurrentHashMap<String, ConcurrentHashMap<String, ConcurrentBitSet>> keywords =
-        new ConcurrentHashMap<>();
+    final MetadataIndex metadata = new MetadataIndex();
 
     State(IndexSettings settings) {
       this.vectors = settings.newVectorIndex();
@@ -135,12 +134,7 @@ public final class SearchIndex implements Closeable {
       }
       int ord = nextOrd.getAndIncrement();
       docs.set(ord, d);
-      for (Map.Entry<String, Object> f : d.fields().entrySet()) {
-        for (String value : keywordValues(f.getValue())) {
-          keywords.computeIfAbsent(f.getKey(), k -> new ConcurrentHashMap<>())
-              .computeIfAbsent(value, v -> new ConcurrentBitSet()).set(ord);
-        }
-      }
+      metadata.add(ord, d.fields());
       if (d.text() != null) {
         text.add(ord, d.text());
       }
@@ -386,6 +380,28 @@ public final class SearchIndex implements Closeable {
     if (doc.vector() != null) {
       settings.similarity().prepare(doc.vector()); // rejects NaN/Inf and zero vectors for cosine
     }
+    for (Map.Entry<String, Object> f : doc.fields().entrySet()) {
+      requireFinite(doc.id(), f.getKey(), f.getValue());
+    }
+  }
+
+  /**
+   * NaN and infinite numbers are rejected: JSON has no representation for them, so the WAL and
+   * snapshots would store them as strings and a restart would silently change the document.
+   */
+  private static void requireFinite(String id, String field, Object v) {
+    if (v instanceof Double d && !Double.isFinite(d) || v instanceof Float x && !Float.isFinite(x)) {
+      throw new IllegalArgumentException("document [" + id + "] field [" + field
+          + "] holds a non-finite number (" + v + "), which cannot be stored");
+    } else if (v instanceof List<?> l) {
+      for (Object x : l) {
+        requireFinite(id, field, x);
+      }
+    } else if (v instanceof Map<?, ?> m) {
+      for (Map.Entry<?, ?> e : m.entrySet()) {
+        requireFinite(id, field + "." + e.getKey(), e.getValue());
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -413,8 +429,7 @@ public final class SearchIndex implements Closeable {
       BitSet filter = null;
       int filterMatches = -1;
       if (req.filter() != null) {
-        filter = evaluate(s, req.filter(), max);
-        filter.andNot(s.deleted.snapshot(max));
+        filter = liveMatches(s, req.filter(), max);
         filterMatches = filter.cardinality();
       } else if (s.deletedCount.get() > 0) {
         filter = new BitSet(max);
@@ -523,31 +538,50 @@ public final class SearchIndex implements Closeable {
   // Filters
   // ---------------------------------------------------------------------------------------------
 
+  /** Ordinals of live documents matching {@code f}. */
+  private BitSet liveMatches(State s, Filter f, int max) {
+    BitSet out = evaluate(s, f, max);
+    out.andNot(s.deleted.snapshot(max));
+    return out;
+  }
+
+  /** Ids of the live documents matching {@code f}; the same evaluation searches use. */
+  java.util.Set<String> matchingIds(Filter f) {
+    lock.readLock().lock();
+    try {
+      ensureOpen();
+      State s = state;
+      int max = s.nextOrd.get();
+      java.util.Set<String> ids = new java.util.HashSet<>();
+      BitSet bits = liveMatches(s, f, max);
+      for (int ord = bits.nextSetBit(0); ord >= 0; ord = bits.nextSetBit(ord + 1)) {
+        ids.add(s.docs.get(ord).id());
+      }
+      return ids;
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
   private BitSet evaluate(State s, Filter f, int max) {
     return switch (f) {
-      case Filter.Term t -> termBits(s, t.field(), t.value(), max);
+      case Filter.Term t -> s.metadata.term(t.field(), t.value(), max);
       case Filter.Terms t -> {
         BitSet out = new BitSet(max);
         for (Object v : t.values()) {
-          out.or(termBits(s, t.field(), v, max));
+          s.metadata.orTerm(out, t.field(), v, max);
         }
         yield out;
       }
-      case Filter.Range r -> scan(s, max, doc -> {
-        for (Object v : values(doc.fields().get(r.field()))) {
-          if (v instanceof Number num) {
-            double x = num.doubleValue();
-            if ((r.gte() == null || x >= r.gte()) && (r.gt() == null || x > r.gt())
-                && (r.lte() == null || x <= r.lte()) && (r.lt() == null || x < r.lt())) {
-              return true;
-            }
-          }
+      case Filter.Range r -> s.metadata.range(r.field(), r.gte(), r.gt(), r.lte(), r.lt(), max);
+      case Filter.Exists e -> {
+        BitSet out = s.metadata.exists(e.field(), max);
+        if ("text".equals(e.field()) || "vector".equals(e.field())) {
+          boolean text = "text".equals(e.field());
+          out.or(scan(s, max, doc -> text ? doc.text() != null : doc.vector() != null));
         }
-        return false;
-      });
-      case Filter.Exists e -> scan(s, max, doc -> doc.fields().get(e.field()) != null
-          || ("text".equals(e.field()) && doc.text() != null)
-          || ("vector".equals(e.field()) && doc.vector() != null));
+        yield out;
+      }
       case Filter.Bool b -> {
         BitSet out = new BitSet(max);
         out.set(0, max);
@@ -569,52 +603,12 @@ public final class SearchIndex implements Closeable {
     };
   }
 
-  private static BitSet termBits(State s, String field, Object value, int max) {
-    Map<String, ConcurrentBitSet> postings = s.keywords.get(field);
-    if (postings == null) {
-      return new BitSet(max);
-    }
-    BitSet out = new BitSet(max);
-    for (String key : keywordValues(value)) {
-      ConcurrentBitSet bits = postings.get(key);
-      if (bits != null) {
-        out.or(bits.snapshot(max));
-      }
-    }
-    return out;
-  }
-
   private static BitSet scan(State s, int max, java.util.function.Predicate<Document> p) {
     BitSet out = new BitSet(max);
     for (int ord = 0; ord < max; ord++) {
       Document d = s.docs.get(ord);
       if (d != null && p.test(d)) {
         out.set(ord);
-      }
-    }
-    return out;
-  }
-
-  private static List<Object> values(Object v) {
-    if (v == null) {
-      return List.of();
-    }
-    if (v instanceof List<?> l) {
-      return new ArrayList<>(l);
-    }
-    return List.of(v);
-  }
-
-  /** Normalizes scalar values to keyword terms, so 42, 42.0 and "42" all match each other. */
-  static List<String> keywordValues(Object v) {
-    List<String> out = new ArrayList<>();
-    for (Object x : values(v)) {
-      if (x instanceof Number n) {
-        double d = n.doubleValue();
-        out.add(d == Math.rint(d) && !Double.isInfinite(d) ? Long.toString((long) d)
-            : Double.toString(d));
-      } else if (x != null && !(x instanceof Map)) {
-        out.add(x.toString());
       }
     }
     return out;
@@ -692,6 +686,7 @@ public final class SearchIndex implements Closeable {
     vector.put("hot_bytes", vs.hotBytes());
     m.put("vectors", vector);
     m.put("text", Map.of("docs", s.text.docCount(), "terms", s.text.termCount()));
+    m.put("metadata", s.metadata.stats());
     long searches = searchOps.sum();
     m.put("operations", Map.of(
         "index_total", indexOps.sum(),
